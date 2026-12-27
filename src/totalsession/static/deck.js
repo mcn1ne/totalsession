@@ -151,6 +151,44 @@ function addPane(info) {
   return pane;
 }
 
+// ---- 보기 방식과 새 답변 표시 ----
+
+let current = null; // 하나씩 보기에서 보이는 칸
+const unread = new Set(); // 답변이 왔지만 아직 보지 않은 칸
+const single = () => load("layout", "split") === "single";
+const focusedPane = () => document.activeElement?.closest?.(".pane")?.dataset.pane;
+
+function arrange() {
+  if (!panes.has(current)) current = panes.keys().next().value ?? null;
+  const alone = single();
+  for (const [id, pane] of panes) pane.root.hidden = alone && id !== current;
+  const columns = alone ? 1 : Math.ceil(Math.sqrt(panes.size)) || 1;
+  $("panes").style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+}
+
+// 지금 보고 있는 칸: 하나씩 보기에서는 보이는 칸, 나눠 보기에서는 고른 칸. 다른 창을 보고 있으면 없다
+const watching = () => (document.hasFocus() ? (single() ? current : focusedPane()) : null);
+
+function show(id) {
+  current = id;
+  arrange();
+  markSeen();
+}
+
+function markSeen() {
+  const focused = focusedPane();
+  if (focused) current = focused;
+  if (unread.delete(watching())) showOpen(showOpen.infos);
+  showTitle();
+  markCurrent();
+}
+
+function showTitle() {
+  const waiting = (showOpen.infos || []).filter((info) => info.status === "waiting").map((info) => info.id);
+  const count = new Set([...waiting, ...unread]).size;
+  document.title = count ? `(${count}) totalsession` : "totalsession";
+}
+
 function render(state) {
   const alive = new Set(state.panes.map((info) => info.id));
   for (const [id, pane] of panes) {
@@ -160,19 +198,24 @@ function render(state) {
     pane.term.dispose();
     pane.root.remove();
     panes.delete(id);
+    unread.delete(id);
   }
   for (const info of state.panes) {
     const pane = panes.get(info.id) || addPane(info);
+    const before = pane.root.dataset.status;
+    if (before && before !== info.status) {
+      if (info.status === "done" || info.status === "error") unread.add(info.id);
+      if (info.status === "working") unread.delete(info.id);
+    }
     pane.root.dataset.status = info.status;
     pane.status.textContent = STATUS[info.status] || info.status;
     pane.label.textContent = info.title ? `${pane.name} · ${info.title}` : pane.name;
   }
-  const columns = Math.ceil(Math.sqrt(panes.size)) || 1;
-  $("panes").style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
-  const waiting = state.panes.filter((info) => info.status === "waiting").length;
-  document.title = waiting ? `(${waiting}) totalsession` : "totalsession";
+  arrange();
+  unread.delete(watching());
   startFolder = state.cwd;
   showOpen(state.panes);
+  showTitle();
   focusWanted();
   // 세션이 열리거나 닫히거나 번호가 바뀌면 이전 대화 목록도 달라진다
   const key = state.panes.map((info) => `${info.session_id}${info.status === "ended"}`).join();
@@ -199,6 +242,7 @@ function focusWanted() {
   const pane = panes.get(wanted);
   if (!pane || $("picker").open) return; // 폴더 창이 떠 있는 동안에는 칸에 글을 쓸 수 없다
   wanted = null;
+  show(pane.id);
   pane.root.scrollIntoView({ block: "nearest" });
   pane.term.focus();
 }
@@ -237,8 +281,10 @@ function showOpen(infos) {
     () => openPast(session)));
   $("open-count").textContent = infos.length + outside.length || "";
   fill($("open"), [...infos.map((info) => {
-    const row = listItem(info.title || "새 대화", `${STATUS[info.status]} · ${folderName(info.cwd)}`, info.cwd,
+    const fresh = unread.has(info.id);
+    const row = listItem(info.title || "새 대화", `${fresh ? (info.status === "error" ? "오류로 멈춤" : "새 답변") : STATUS[info.status]} · ${folderName(info.cwd)}`, info.cwd,
       () => { wanted = info.id; focusWanted(); });
+    row.firstChild.classList.toggle("unread", fresh);
     row.firstChild.dataset.status = info.status;
     row.firstChild.dataset.pane = info.id;
     return row;
@@ -247,7 +293,7 @@ function showOpen(infos) {
 }
 
 function markCurrent() {
-  const id = document.activeElement?.closest?.(".pane")?.dataset.pane;
+  const id = single() ? current : focusedPane();
   for (const button of $("open").querySelectorAll(".item")) {
     button.classList.toggle("current", Boolean(id) && button.dataset.pane === id);
   }
@@ -524,8 +570,13 @@ $("toggle-list").onclick = () => {
   $("toggle-list").textContent = open ? "목록 접기" : "목록 펼치기";
   $("toggle-list").setAttribute("aria-expanded", String(open));
 };
-document.addEventListener("focusin", markCurrent);
-window.addEventListener("focus", loadPast);
+document.addEventListener("focusin", markSeen);
+window.addEventListener("focus", () => { markSeen(); loadPast(); });
+$("layout").value = load("layout", "split");
+$("layout").onchange = () => {
+  localStorage.setItem("layout", JSON.stringify($("layout").value));
+  show(current);
+};
 setInterval(() => { if (!document.hidden) loadPast(); }, 5000); // 터미널에서 새로 켠 대화도 보이게
 $("toggle").onclick = () => showSide($("side").hidden);
 deviceDark.addEventListener("change", applyTheme);

@@ -1,6 +1,6 @@
 [project]
 name = "totalsession"
-version = "0.1.0"
+version = "1.0.0"
 description = "Claude Code 여러 세션을 한 창에서 보고, 모르는 말을 드래그해 곁질문하기"
 readme = "README.md"
 license = "MIT"

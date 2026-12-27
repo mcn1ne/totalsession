@@ -12,7 +12,13 @@
 <header>
   <button type="button" id="toggle-list" aria-expanded="true">목록 접기</button>
   <span id="notice" role="status"></span>
-  <label id="theme-label">화면
+  <label class="choice">보기
+    <select id="layout">
+      <option value="split">나눠 보기</option>
+      <option value="single">하나씩 보기</option>
+    </select>
+  </label>
+  <label class="choice">화면
     <select id="theme">
       <option value="auto">기기 설정</option>
       <option value="light">데이</option>
