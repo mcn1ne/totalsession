@@ -531,6 +531,7 @@ $("toggle").onclick = () => showSide($("side").hidden);
 deviceDark.addEventListener("change", applyTheme);
 $("theme").onchange = () => { localStorage.setItem("theme", JSON.stringify($("theme").value)); applyTheme(); };
 applyTheme();
+if (MAC) $("hold-key").textContent = "Option(⌥)";
 $("mode").value = load("mode", "context");
 $("mode").onchange = () => localStorage.setItem("mode", JSON.stringify($("mode").value));
 $("explain").onclick = () => askPicked("고른 글이 무슨 뜻인지 설명해 주세요.");

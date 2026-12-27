@@ -71,7 +71,7 @@ totalsession -b                    # 웹 화면 열기
 
 **데이/나이트 모드:** 오른쪽 위에서 고릅니다. "기기 설정"은 컴퓨터의 밝은/어두운 모드를 따릅니다. Claude 화면의 글자색까지 맞추려면 Claude에서 `/theme`도 바꾸세요.
 
-Claude가 마우스를 직접 쓰는 화면(fullscreen)이라면 `Option`(Windows는 `Shift`)을 누른 채 드래그합니다.
+Claude가 마우스를 직접 쓰는 화면(fullscreen)에서는 그냥 드래그하면 질문 창이 뜨지 않습니다. 맥은 `Option`, Windows는 `Shift`를 누른 채 드래그하거나 두 번 누르세요.
 
 Windows에서는 `Ctrl+V`로 붙여넣고, 글을 고른 상태에서 `Ctrl+C`를 누르면 복사됩니다. 고른 글이 없으면 `Ctrl+C`는 평소처럼 Claude를 멈춥니다.
 
