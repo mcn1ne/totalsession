@@ -43,6 +43,21 @@ totalsession --stop     # 끄기 (열려 있던 Claude도 함께 꺼집니다)
 - 컴퓨터를 다시 켜면 꺼져 있으니 다시 켜야 합니다.
 - 새 버전으로 올리려면 `totalsession --stop` 뒤에 `uv tool upgrade totalsession`을 실행합니다.
 
+### 터미널과 웹에서 같은 대화 쓰기
+
+`claude` 대신 이렇게 켜면, 터미널에서 평소처럼 쓰면서 웹의 "열린 세션"에서도 같은 화면을 보고 입력할 수 있습니다.
+
+```bash
+cd ~/내폴더
+totalsession claude                # 뒤에 claude 옵션을 그대로 쓸 수 있습니다
+totalsession claude --resume       # 이전 대화를 골라서 이어 하기
+totalsession -b                    # 웹 화면 열기
+```
+
+- 화면 크기는 지금 입력하는 쪽에 맞춥니다. 보고만 있는 쪽은 잠시 잘리거나 빈 곳이 생길 수 있습니다.
+- 터미널 창을 닫아도 웹에서 계속할 수 있습니다. `/exit`로 끝내면 웹에서도 사라집니다.
+- 그냥 `claude`로 켠 대화는 함께 쓸 수 없습니다. 끝낸 뒤 `totalsession claude --resume`으로 이어 하세요.
+
 ## 쓰는 법
 
 1. 왼쪽 **새 세션**을 누르고 폴더를 고르면 칸이 늘어납니다. 새 폴더가 필요하면 그 창 아래에 이름을 쓰고 **새 폴더 만들기**를 누르세요. 칸 안은 진짜 Claude Code라서 평소처럼 쓰면 됩니다.

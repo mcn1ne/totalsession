@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 
-from totalsession import library, side, system
+from totalsession import background, library, side, system
 from totalsession.server import Deck
 
 # 운영체제와 관계없이 돌도록 가짜 claude를 파이썬으로 쓴다
 FAKE = """
-import json, sys
+import json, os, sys
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 args = sys.argv[1:]
@@ -27,6 +27,10 @@ else:
     json.loads(args[args.index("--settings") + 1])  # 따옴표가 망가지지 않고 왔는지
     print("ARGS", *args[2:])
     for line in sys.stdin:
+        if line.strip() == "exit":
+            break
+        if line.strip() == "size":
+            print("size:%dx%d" % tuple(reversed(os.get_terminal_size(1))))
         print("got:" + line.strip())
 """
 
@@ -96,6 +100,14 @@ def test_guard(run_deck):
     run_deck(scenario)
 
 
+async def read_until(socket, text):
+    seen = b""
+    while text.encode() not in seen:
+        message = await socket.receive()
+        if isinstance(message.data, bytes):
+            seen += message.data
+
+
 def test_pane_and_side_question(run_deck, tmp_path):
     async def scenario(deck, client):
         assert (await client.post("/api/panes", json={"cwd": "/없는폴더"})).status == 400
@@ -103,9 +115,8 @@ def test_pane_and_side_question(run_deck, tmp_path):
         async with client.ws_connect(f"/ws/panes/{info['id']}") as socket:
             await socket.send_json({"rows": 20, "cols": 60})
             await socket.send_json({"input": "안녕\r"})
-            seen = b""
-            while "got:안녕".encode() not in seen:
-                seen += (await socket.receive()).data
+            assert "rows" in await socket.receive_json()  # 크기가 먼저 와야 글이 제자리에 그려진다
+            await read_until(socket, "got:안녕")
 
         ask = f"/api/panes/{info['id']}/ask"
         body = {"selection": "x", "question": "뭐예요?", "history": []}
@@ -274,3 +285,76 @@ def test_background_start_reopen_stop(tmp_path):
     assert code == 0 and "껐습니다" in stopped, stopped
     assert not saved.exists()
     assert run("--stop")[0] == 1
+
+
+def test_terminal_and_web_share_one_claude(run_deck, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    async def scenario(deck, client):
+        background.remember(deck.port, deck.token)
+        seen, ended = bytearray(), asyncio.Event()
+        code = f"from totalsession import attach; attach.run({deck.port}, ['--model', 'x y'])"
+        env = dict(system.os.environ) | {"ONLY_HERE": "1", "TERM": "xterm-256color"}
+        # 사용자의 터미널 창 역할
+        window = system.Terminal(
+            [sys.executable, "-I", "-c", code], str(tmp_path), env, (25, 90), seen.extend, ended.set
+        )
+
+        async def shown(text):
+            while text.encode() not in seen:
+                assert not ended.is_set(), seen.decode(errors="replace")
+                await asyncio.sleep(0.01)
+
+        try:
+            await shown("--model x y")
+            [pane] = deck.panes.values()
+            async with client.ws_connect(f"/ws/panes/{pane.id}") as web_view:
+                first = await web_view.receive_json()
+                assert (first["rows"], first["cols"]) == (25, 90)
+                await web_view.send_json({"rows": 20, "cols": 60, "redraw": True})
+                await web_view.send_json({"input": "\x1b[?1;2c"})  # 자동 답장은 쓰는 창만 보낸다
+                await asyncio.sleep(0.4)  # 새 창을 위해 다시 그리는 동안은 크기가 잠깐 다르다
+                window.write("size\r")
+                await read_until(web_view, "size:25x90")
+                assert pane.size == (25, 90)
+
+                await web_view.send_json({"input": "웹에서\r"})
+                await shown("got:웹에서")
+                assert pane.size == (20, 60)
+
+                window.write("터미널에서\r")
+                await read_until(web_view, "got:터미널에서")
+                assert pane.size == (25, 90)
+
+                window.resize(28, 95)
+                while pane.size != (28, 95):
+                    await asyncio.sleep(0.01)
+                window.write("exit\r")
+                await asyncio.wait_for(ended.wait(), 10)
+                while deck.panes:  # Claude도 터미널도 끝났으면 웹에서 사라진다
+                    await asyncio.sleep(0.01)
+        finally:
+            window.stop(force=True)
+
+    run_deck(scenario)
+
+
+def test_closing_the_terminal_keeps_claude_on_the_web(run_deck, tmp_path):
+    async def scenario(deck, client):
+        body = {"cwd": str(tmp_path), "args": ["--resume=abc"], "env": dict(system.os.environ), "rows": 25, "cols": 90}
+        info = await (await client.post("/api/claude", json=body)).json()
+        assert info["session_id"] is None  # 옵션으로 고른 대화의 번호는 훅으로 안다
+        path = f"/ws/panes/{info['id']}"
+        async with client.ws_connect(path) as web_view:
+            await web_view.send_json({"rows": 20, "cols": 60})
+            async with client.ws_connect(path + "?terminal=1") as terminal:
+                await terminal.send_json({"rows": 25, "cols": 90, "active": True})
+                await read_until(terminal, "ARGS --resume=abc")
+            pane = deck.panes[info["id"]]
+            while pane.size != (20, 60):  # 남은 창에 크기를 맞춘다
+                await asyncio.sleep(0.01)
+            await web_view.send_json({"input": "계속\r"})
+            await read_until(web_view, "got:계속")
+
+    run_deck(scenario)

@@ -32,7 +32,9 @@ async def main(port: int) -> None:
             async with asyncio.timeout(40), client.ws_connect(f"/ws/panes/{pane}") as socket:
                 await socket.send_json({"rows": 40, "cols": 120})
                 while "Claude" not in screen(seen):
-                    seen += (await socket.receive()).data
+                    message = await socket.receive()
+                    if isinstance(message.data, bytes):  # 글로 오는 것은 화면 크기 알림이다
+                        seen += message.data
         finally:
             print(ascii(screen(seen))[:600])
             await client.delete(f"/api/panes/{pane}")

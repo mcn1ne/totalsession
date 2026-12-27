@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -13,11 +14,12 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import background, library, side, system
+from . import attach, background, library, side, system
 
 STATIC = Path(__file__).parent / "static"
 HOOK = Path(__file__).parent / "hook.py"
 REPLAY_BYTES = 1_000_000
+DEFAULT_PORT = 8765
 # Claude Code 안에서 totalsession을 켰을 때, 바깥 세션의 표시가 새 세션에 섞이지 않게 뺀다.
 OUTER_SESSION_ENV = (
     "CLAUDECODE",
@@ -44,8 +46,17 @@ STATUS_BY_EVENT = {
 }
 
 
-def clean_env() -> dict:
-    return {key: value for key, value in os.environ.items() if key not in OUTER_SESSION_ENV}
+# 어느 대화를 열지 고르는 claude 옵션. 이것이 있으면 번호를 따로 정해 주지 않는다
+SESSION_OPTIONS = {"-r", "--resume", "-c", "--continue", "--session-id", "--from-pr", "--fork-session"}
+# 사람이 누른 키가 아니라 터미널이 스스로 보내는 것: 질문에 대한 답, 창을 벗어남, 마우스가 지나감
+AUTOMATIC = re.compile(
+    r"(?:\x1b\[[?>=][\d;]*(?:\$y|[cnuR])|\x1b\[[\d;]*[Rnt]|\x1b\[O|\x1b\[<35;\d+;\d+M"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_][^\x1b]*\x1b\\)+"
+)
+
+
+def clean_env(env: dict | None = None) -> dict:
+    return {key: value for key, value in (env or os.environ).items() if key not in OUTER_SESSION_ENV}
 
 
 def hook_settings() -> str:
@@ -58,30 +69,42 @@ def hook_settings() -> str:
 class Pane:
     """claude 프로세스 하나와 그 화면."""
 
-    def __init__(self, deck: "Deck", cwd: str, resume: str | None, fork: bool):
+    def __init__(
+        self, deck: "Deck", cwd: str, resume: str | None = None, fork: bool = False,
+        args: list[str] | None = None, env: dict | None = None, size: tuple[int, int] = (30, 100),
+    ):  # fmt: skip
         self.id = secrets.token_hex(4)
         self.deck = deck
         self.cwd = cwd
-        # 복사본의 번호는 Claude가 정하므로 훅으로 알게 된다
-        self.session_id = None if fork else resume or str(uuid.uuid4())
+        # args는 터미널에서 totalsession claude 뒤에 쓴 옵션이다. 웹에서 열면 None
+        chosen = any(arg.split("=")[0] in SESSION_OPTIONS for arg in args or [])
+        # 복사본이나 옵션으로 고른 대화의 번호는 Claude가 정하므로 훅으로 알게 된다
+        self.session_id = None if fork or chosen else resume or str(uuid.uuid4())
         self.title = ""
         self.transcript: Path | None = None
         self.status = "starting"
         self.output = bytearray()
+        # 화면 하나를 여러 창이 함께 본다. 크기는 지금 쓰는 창(active)에 맞춘다
         self.viewers: set[asyncio.Queue] = set()
+        self.sizes: dict[asyncio.Queue, tuple[int, int]] = {}
+        self.active: asyncio.Queue | None = None
+        self.size = size
+        # 터미널에서 연 칸은 그 터미널이 떠났고 Claude도 끝났으면 웹에서 치운다
+        self.terminal_left = False
 
         command = [*deck.claude, "--settings", hook_settings()]
         if resume:
             command += ["--resume", resume] + (["--fork-session"] if fork else [])
-        else:
+        elif self.session_id:
             command += ["--session-id", self.session_id]
-        env = clean_env() | {
+        command += args or []
+        env = clean_env(env) | {
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "DECK_HOOK_URL": f"http://127.0.0.1:{deck.port}/hook/{self.id}",
             "DECK_HOOK_TOKEN": deck.hook_token,
         }
-        self.terminal = system.Terminal(command, cwd, env, self._output, self._ended)
+        self.terminal = system.Terminal(command, cwd, env, size, self._output, self._ended)
 
     def info(self) -> dict:
         return {
@@ -97,14 +120,61 @@ class Pane:
         self.output += data
         if len(self.output) > REPLAY_BYTES:
             del self.output[: len(self.output) - REPLAY_BYTES]
-        for queue in self.viewers:
-            queue.put_nowait(data)
+        self.tell(data)
 
     def _ended(self) -> None:
+        self.tell({"ended": True})
         self.set_status("ended")
+        self.tidy()
 
-    def resize(self, rows: int, cols: int) -> None:
-        self.terminal.resize(max(2, min(rows, 500)), max(10, min(cols, 1000)))
+    def tell(self, item) -> None:
+        for queue in self.viewers:
+            queue.put_nowait(item)
+
+    def first(self) -> list:
+        """새로 보는 창에 처음 보낼 것. 크기를 먼저 맞춰야 글이 제자리에 그려진다."""
+        items = [{"rows": self.size[0], "cols": self.size[1]}, bytes(self.output)]
+        return items + ([{"ended": True}] if self.status == "ended" else [])
+
+    def on_message(self, viewer: asyncio.Queue, message: dict) -> None:
+        if "input" in message:
+            automatic = AUTOMATIC.fullmatch(message["input"])
+            if not automatic:
+                self.active = viewer
+            elif viewer is not self.active:
+                return  # 같은 질문에 창마다 답하면 Claude가 헷갈린다. 쓰는 창만 답한다
+        if "rows" in message:
+            rows, cols = int(message["rows"]), int(message["cols"])
+            self.sizes[viewer] = max(2, min(rows, 500)), max(10, min(cols, 1000))
+            if message.get("active") or self.active is None:
+                self.active = viewer
+        self.fit()
+        if message.get("redraw"):
+            # 크기를 한 번 바꿨다 되돌리면 Claude가 화면을 새로 그린다 (새로 보는 창의 깨짐 방지)
+            self.terminal.resize(max(2, self.size[0] - 1), self.size[1])
+            asyncio.get_running_loop().call_later(0.15, lambda: self.terminal.resize(*self.size))
+        if "input" in message:
+            self.terminal.write(message["input"])
+
+    def fit(self) -> None:
+        size = self.sizes.get(self.active, self.size)
+        if size != self.size:
+            self.size = size
+            self.tell({"rows": size[0], "cols": size[1]})
+            self.terminal.resize(*size)
+
+    def leave(self, viewer: asyncio.Queue, terminal: bool) -> None:
+        self.sizes.pop(viewer, None)
+        if self.active is viewer:
+            self.active = next(iter(self.sizes), None)
+            self.fit()
+        if terminal:
+            self.terminal_left = True
+            self.tidy()
+
+    def tidy(self) -> None:
+        if self.terminal_left and self.status == "ended" and self.deck.panes.pop(self.id, None):
+            self.deck.broadcast()
 
     def set_status(self, status: str) -> None:
         self.status = status
@@ -200,6 +270,19 @@ class Deck:
         self.broadcast()
         return web.json_response(pane.info())
 
+    async def create_from_terminal(self, request: web.Request):
+        body = await request.json()
+        cwd = Path(str(body["cwd"]))
+        if not cwd.is_dir():
+            raise web.HTTPBadRequest(text=f"폴더가 없습니다: {cwd}")
+        args = [str(arg) for arg in body["args"]]
+        env = {str(key): str(value) for key, value in body["env"].items()}
+        size = max(2, min(int(body["rows"]), 500)), max(10, min(int(body["cols"]), 1000))
+        pane = Pane(self, str(cwd), args=args, env=env, size=size)
+        self.panes[pane.id] = pane
+        self.broadcast()
+        return web.json_response(pane.info())
+
     def open_ids(self) -> set[str]:
         return {
             pane.session_id
@@ -256,13 +339,15 @@ class Deck:
         self.pane(request).on_hook(await request.json())
         return web.json_response({})
 
-    async def pump(self, request: web.Request, queues: set, first, on_text=None):
+    async def pump(self, request: web.Request, queues: set, queue: asyncio.Queue, on_text=None):
         """큐에 쌓인 것을 웹소켓으로 보내고, 받은 글은 on_text에 넘긴다."""
         socket = web.WebSocketResponse(heartbeat=30, max_msg_size=8 * 1024 * 1024)
-        await socket.prepare(request)
-        queue: asyncio.Queue = asyncio.Queue()
-        queue.put_nowait(first)
-        queues.add(queue)
+        queues.add(queue)  # 준비하는 동안 나온 화면도 놓치지 않게 먼저 넣는다
+        try:
+            await socket.prepare(request)
+        except BaseException:
+            queues.discard(queue)
+            raise
 
         async def send():
             while True:
@@ -286,16 +371,18 @@ class Deck:
     async def pane_socket(self, request: web.Request):
         pane = self.pane(request)
 
-        def on_text(message: dict) -> None:
-            if "input" in message:
-                pane.terminal.write(message["input"])
-            elif "rows" in message:
-                pane.resize(int(message["rows"]), int(message["cols"]))
-
-        return await self.pump(request, pane.viewers, bytes(pane.output), on_text)
+        viewer: asyncio.Queue = asyncio.Queue()
+        for item in pane.first():
+            viewer.put_nowait(item)
+        try:
+            return await self.pump(request, pane.viewers, viewer, lambda message: pane.on_message(viewer, message))
+        finally:
+            pane.leave(viewer, terminal="terminal" in request.query)
 
     async def events(self, request: web.Request):
-        return await self.pump(request, self.watchers, self.snapshot())
+        watcher: asyncio.Queue = asyncio.Queue()
+        watcher.put_nowait(self.snapshot())
+        return await self.pump(request, self.watchers, watcher)
 
     async def ask(self, request: web.Request):
         pane = self.pane(request)
@@ -354,6 +441,7 @@ class Deck:
                 web.get("/api/folders", self.folders),
                 web.post("/api/folders", self.make_folder),
                 web.post("/api/panes", self.create),
+                web.post("/api/claude", self.create_from_terminal),
                 web.delete("/api/panes/{id}", self.close),
                 web.post("/api/panes/{id}/ask", self.ask),
                 web.post("/api/quit", self.quit),
@@ -375,9 +463,14 @@ def main() -> None:
     if system.WINDOWS:  # Git Bash처럼 출력이 파이프로 이어진 창에서도 한글이 깨지지 않게
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(prog="totalsession", description="Claude Code 여러 세션을 한 창에서")
+    if sys.argv[1:2] == ["claude"]:  # 뒤의 옵션은 모두 claude에게 그대로 준다
+        return attach.run(DEFAULT_PORT, sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        prog="totalsession", description="Claude Code 여러 세션을 한 창에서",
+        epilog="totalsession claude [옵션]: 이 터미널에서 Claude를 켜고 웹과 함께 쓰기",
+    )  # fmt: skip
     parser.add_argument("folder", nargs="?", default=".", help="세션을 열 기본 폴더")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
     parser.add_argument("-b", "--background", action="store_true", help="창을 닫아도 계속 돌게 켜기. 이미 켜져 있으면 다시 열기")
     parser.add_argument("--stop", action="store_true", help="켜져 있는 totalsession 끄기")

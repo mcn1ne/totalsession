@@ -78,16 +78,21 @@ function addPane(info) {
   socket.binaryType = "arraybuffer";
   pane.socket = socket;
   const send = (message) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
-  const resize = () => { fit.fit(); send({ rows: term.rows, cols: term.cols }); };
+  // 화면 크기는 서버가 정한다. 여러 창이 함께 볼 때는 지금 쓰는 창에 맞춘다
+  const resize = (extra) => {
+    const size = fit.proposeDimensions();
+    if (size?.rows > 0 && size?.cols > 0) send({ rows: size.rows, cols: size.cols, ...extra });
+  };
 
   let replaying = true;
-  socket.onopen = () => {
-    fit.fit();
-    // 크기를 한 번 바꿨다 되돌리면 Claude가 화면을 새로 그린다 (새로고침 뒤 깨짐 방지)
-    send({ rows: Math.max(2, term.rows - 1), cols: term.cols });
-    setTimeout(resize, 150);
-  };
+  socket.onopen = () => resize({ redraw: true, active: holder.contains(document.activeElement) });
+  holder.addEventListener("focusin", () => resize({ active: true }));
   socket.onmessage = (event) => {
+    if (typeof event.data === "string") {
+      const { rows, cols } = JSON.parse(event.data);
+      if (rows) term.resize(cols, rows);
+      return;
+    }
     // 다시 그리는 옛 출력 속 질문에 화면이 또 대답하지 않도록, 첫 묶음 동안은 입력을 막는다
     const first = replaying;
     term.write(new Uint8Array(event.data), () => { if (first) replaying = false; });
@@ -97,7 +102,7 @@ function addPane(info) {
 
   pane.observer = new ResizeObserver(() => {
     clearTimeout(pane.resizing);
-    pane.resizing = setTimeout(resize, 60);
+    pane.resizing = setTimeout(() => resize(), 60);
   });
   pane.observer.observe(holder);
 

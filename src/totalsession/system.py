@@ -68,13 +68,13 @@ def stop_tree(pid: int, how: str = "SIGTERM") -> None:
 
 class UnixTerminal:
     def __init__(
-        self, command: list[str], cwd: str, env: dict,
+        self, command: list[str], cwd: str, env: dict, size: tuple[int, int],
         on_data: Callable[[bytes], None], on_end: Callable[[], None],
     ):  # fmt: skip
         self.on_data, self.on_end = on_data, on_end
         self.pending = bytearray()
         self.master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
         try:
             self.process = subprocess.Popen(
                 command,
@@ -152,7 +152,7 @@ class WindowsTerminal:
     """ConPTY는 asyncio로 기다릴 수 없어서 읽기와 쓰기를 각각 스레드에서 한다."""
 
     def __init__(
-        self, command: list[str], cwd: str, env: dict,
+        self, command: list[str], cwd: str, env: dict, size: tuple[int, int],
         on_data: Callable[[bytes], None], on_end: Callable[[], None],
     ):  # fmt: skip
         from winpty import PTY
@@ -160,7 +160,7 @@ class WindowsTerminal:
         self.on_data, self.on_end = on_data, on_end
         self.loop = asyncio.get_running_loop()
         self.input: queue.SimpleQueue[str | None] = queue.SimpleQueue()
-        self.pty = PTY(100, 30)
+        self.pty = PTY(size[1], size[0])
         self.pty.spawn(
             command[0],
             cmdline=" " + subprocess.list2cmdline(command[1:]),
