@@ -21,13 +21,27 @@ macOS와 Windows 10(1809)·11에서 씁니다. Windows는 자동 테스트를 �
 
 ```bash
 cd ~/totalsession
-uv run totalsession ~/내폴더     # 세션을 열 폴더 (안 쓰면 현재 폴더)
+uv run totalsession
 ```
 
-Windows에서는 PowerShell에 똑같이 씁니다.
+Windows에서는 PowerShell에 똑같이 씁니다. 작업할 폴더는 켠 뒤 화면에서 고릅니다.
 
 브라우저가 자동으로 열립니다. 끄려면 터미널에서 `Ctrl+C`를 누릅니다. 열려 있던 Claude도 함께 꺼지지만,
 대화 기록은 남아서 왼쪽 "이전 대화"에서 다시 열 수 있습니다.
+
+### 창을 닫아도 계속 켜 두기
+
+한 번 설치해 두면 VS Code 없이 아무 터미널에서나 켤 수 있습니다.
+
+```bash
+uv tool install --python 3.14 git+https://github.com/mcn1ne/totalsession
+totalsession -b         # 켜기. 터미널은 닫아도 됩니다. 이미 켜져 있으면 화면만 다시 엽니다
+totalsession --stop     # 끄기 (열려 있던 Claude도 함께 꺼집니다)
+```
+
+- 브라우저를 닫아도 Claude는 계속 일합니다. 다 썼으면 `--stop`으로 끄세요.
+- 컴퓨터를 다시 켜면 꺼져 있으니 다시 켜야 합니다.
+- 새 버전으로 올리려면 `totalsession --stop` 뒤에 `uv tool upgrade totalsession`을 실행합니다.
 
 ## 쓰는 법
 
@@ -68,7 +82,7 @@ Windows에서는 `Ctrl+V`로 붙여넣고, 글을 고른 상태에서 `Ctrl+C`�
 ## 보안
 
 이 창에서는 컴퓨터에 명령을 내릴 수 있습니다. 그래서 이 컴퓨터(127.0.0.1)에서만 열리고, 켤 때마다 바뀌는
-비밀 주소가 있어야 들어갈 수 있습니다. 터미널에 나온 주소를 다른 사람에게 보여 주지 마세요.
+비밀 주소가 있어야 들어갈 수 있습니다. 켜져 있는 동안 이 주소는 홈 폴더의 `.totalsession`에 나만 읽을 수 있게 저장됩니다. 터미널에 나온 주소를 다른 사람에게 보여 주지 마세요.
 
 ## 알아 둘 점
 

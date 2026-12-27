@@ -246,3 +246,31 @@ def test_windows_npm_install_uses_real_exe(tmp_path, monkeypatch):
     real.parent.mkdir(parents=True)
     real.touch()
     assert system.find_claude() == str(real)
+
+
+def test_background_start_reopen_stop(tmp_path):
+    for name in ("claude", "claude.exe"):  # 켤 때는 있는지만 본다
+        (tmp_path / name).touch(mode=0o755)
+    env = system.os.environ | {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": str(tmp_path)}
+
+    def run(*args):
+        code = "from totalsession.server import main; main()"
+        command = [sys.executable, "-I", "-c", code, "--port", "18766", *args]
+        done = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, timeout=30)
+        return done.returncode, done.stdout.decode("utf-8") + done.stderr.decode("utf-8")
+
+    start = ("-b", "--no-open")
+    try:
+        code, first = run(*start)
+        assert code == 0 and "백그라운드에서 켰습니다" in first, first
+        saved = tmp_path / ".totalsession" / "18766.json"
+        if not system.WINDOWS:
+            assert saved.stat().st_mode & 0o077 == 0
+        code, second = run(*start)
+        assert code == 0 and "이미 켜져" in second, second
+        assert json.loads(saved.read_text())["token"] in first and first.split("t=")[1][:43] in second
+    finally:
+        code, stopped = run("--stop")
+    assert code == 0 and "껐습니다" in stopped, stopped
+    assert not saved.exists()
+    assert run("--stop")[0] == 1

@@ -22,3 +22,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv run --locked pytest -v
       - run: uv run --locked totalsession --help
+      # 진짜 Claude Code로 켜 본다. 단계마다 터미널이 새로 열리므로 창을 닫아도 도는지도 확인된다
+      - run: npm install -g @anthropic-ai/claude-code
+      - run: uv run --locked totalsession -b --no-open
+      - run: uv run --locked python tests/smoke.py
+      - run: uv run --locked totalsession --stop

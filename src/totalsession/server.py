@@ -13,7 +13,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import library, side, system
+from . import background, library, side, system
 
 STATIC = Path(__file__).parent / "static"
 HOOK = Path(__file__).parent / "hook.py"
@@ -328,6 +328,11 @@ class Deck:
             await stream.aclose()  # 창을 닫거나 "멈춤"을 누르면 프로세스도 끝낸다
         return response
 
+    async def quit(self, request: web.Request):
+        # 답을 먼저 보내고 Ctrl+C와 같은 길로 끝낸다
+        asyncio.get_running_loop().call_later(0.2, _exit)
+        return web.json_response({})
+
     async def shutdown(self, app: web.Application) -> None:
         panes = list(self.panes.values())
         for pane in panes:
@@ -337,6 +342,7 @@ class Deck:
             await asyncio.sleep(0.05)
         for pane in panes:
             pane.terminal.stop(force=True)
+        background.forget(self.port, self.token)
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[self.guard], client_max_size=1024 * 1024)
@@ -350,6 +356,7 @@ class Deck:
                 web.post("/api/panes", self.create),
                 web.delete("/api/panes/{id}", self.close),
                 web.post("/api/panes/{id}/ask", self.ask),
+                web.post("/api/quit", self.quit),
                 web.get("/ws/events", self.events),
                 web.get("/ws/panes/{id}", self.pane_socket),
                 web.post("/hook/{id}", self.hook),
@@ -360,6 +367,10 @@ class Deck:
         return app
 
 
+def _exit() -> None:
+    raise web.GracefulExit
+
+
 def main() -> None:
     if system.WINDOWS:  # Git Bash처럼 출력이 파이프로 이어진 창에서도 한글이 깨지지 않게
         sys.stdout.reconfigure(encoding="utf-8")
@@ -368,7 +379,11 @@ def main() -> None:
     parser.add_argument("folder", nargs="?", default=".", help="세션을 열 기본 폴더")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
+    parser.add_argument("-b", "--background", action="store_true", help="창을 닫아도 계속 돌게 켜기. 이미 켜져 있으면 다시 열기")
+    parser.add_argument("--stop", action="store_true", help="켜져 있는 totalsession 끄기")
     args = parser.parse_args()
+    if args.stop:
+        return background.stop(args.port)
 
     claude = system.find_claude()
     if not claude:
@@ -377,10 +392,21 @@ def main() -> None:
     if not folder.is_dir():
         sys.exit(f"폴더가 없습니다: {folder}")
 
+    address = f"http://127.0.0.1:{args.port}/login?t="
+    if args.background:
+        already = background.running(args.port)
+        url = address + (already or background.start(folder, args.port))
+        print("이미 켜져 있어서 다시 엽니다." if already else "백그라운드에서 켰습니다. 이 창은 닫아도 됩니다.")
+        print(f"\n  주소 (다른 사람에게 보여 주지 마세요)\n  {url}\n\n  끄기: totalsession --stop")
+        if not args.no_open:
+            webbrowser.open(url)
+        return
+
     deck = Deck([claude], args.port, str(folder))
-    url = f"http://127.0.0.1:{args.port}/login?t={deck.token}"
+    url = address + deck.token
 
     def ready(*_):
+        background.remember(args.port, deck.token)
         print(f"\n  totalsession 주소 (다른 사람에게 보여 주지 마세요)\n  {url}\n\n  끄기: Ctrl+C", flush=True)
         if not args.no_open:
             webbrowser.open(url)
