@@ -1,0 +1,394 @@
+"""totalsession 서버: 진짜 claude CLI를 여러 개 켜고 브라우저 한 창에 이어 준다."""
+
+import argparse
+import asyncio
+import json
+import os
+import secrets
+import sys
+import time
+import uuid
+import webbrowser
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from . import library, side, system
+
+STATIC = Path(__file__).parent / "static"
+HOOK = Path(__file__).parent / "hook.py"
+REPLAY_BYTES = 1_000_000
+# Claude Code 안에서 totalsession을 켰을 때, 바깥 세션의 표시가 새 세션에 섞이지 않게 뺀다.
+OUTER_SESSION_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+)
+STATUS_BY_EVENT = {
+    "SessionStart": "ready",
+    "UserPromptSubmit": "working",
+    "PostToolUse": "working",
+    "PermissionRequest": "waiting",
+    "Stop": "done",
+    "StopFailure": "error",
+}
+
+
+def clean_env() -> dict:
+    return {key: value for key, value in os.environ.items() if key not in OUTER_SESSION_ENV}
+
+
+def hook_settings() -> str:
+    # args가 있으면 셸을 거치지 않는다. Windows의 Git Bash와 PowerShell 차이를 타지 않게 한다.
+    hook = {"type": "command", "command": sys.executable, "args": ["-I", str(HOOK)], "timeout": 5}
+    entry = [{"hooks": [hook]}]
+    return json.dumps({"hooks": {event: entry for event in STATUS_BY_EVENT}})
+
+
+class Pane:
+    """claude 프로세스 하나와 그 화면."""
+
+    def __init__(self, deck: "Deck", cwd: str, resume: str | None, fork: bool):
+        self.id = secrets.token_hex(4)
+        self.deck = deck
+        self.cwd = cwd
+        # 복사본의 번호는 Claude가 정하므로 훅으로 알게 된다
+        self.session_id = None if fork else resume or str(uuid.uuid4())
+        self.title = ""
+        self.transcript: Path | None = None
+        self.status = "starting"
+        self.output = bytearray()
+        self.viewers: set[asyncio.Queue] = set()
+
+        command = [*deck.claude, "--settings", hook_settings()]
+        if resume:
+            command += ["--resume", resume] + (["--fork-session"] if fork else [])
+        else:
+            command += ["--session-id", self.session_id]
+        env = clean_env() | {
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "DECK_HOOK_URL": f"http://127.0.0.1:{deck.port}/hook/{self.id}",
+            "DECK_HOOK_TOKEN": deck.hook_token,
+        }
+        self.terminal = system.Terminal(command, cwd, env, self._output, self._ended)
+
+    def info(self) -> dict:
+        return {
+            "id": self.id,
+            "cwd": self.cwd,
+            "status": self.status,
+            "title": self.title,
+            "session_id": self.session_id,
+            "windows_build": system.windows_build(),
+        }
+
+    def _output(self, data: bytes) -> None:
+        self.output += data
+        if len(self.output) > REPLAY_BYTES:
+            del self.output[: len(self.output) - REPLAY_BYTES]
+        for queue in self.viewers:
+            queue.put_nowait(data)
+
+    def _ended(self) -> None:
+        self.set_status("ended")
+
+    def resize(self, rows: int, cols: int) -> None:
+        self.terminal.resize(max(2, min(rows, 500)), max(10, min(cols, 1000)))
+
+    def set_status(self, status: str) -> None:
+        self.status = status
+        self.deck.broadcast()
+
+    def on_hook(self, event: dict) -> None:
+        # /clear 나 /resume 을 하면 세션 번호가 바뀌므로 매번 새로 받아 적는다.
+        if event.get("session_id"):
+            self.session_id = event["session_id"]
+        if event.get("transcript_path"):
+            self.transcript = Path(event["transcript_path"])
+            self.title = library.title(self.transcript)
+        status = STATUS_BY_EVENT.get(event.get("hook_event_name"))
+        if status and self.status != "ended":
+            self.set_status(status)
+
+
+class Deck:
+    def __init__(self, claude: list[str], port: int, cwd: str):
+        self.claude = claude
+        self.port = port
+        self.cwd = cwd
+        self.token = secrets.token_urlsafe(32)
+        self.hook_token = secrets.token_urlsafe(32)
+        self.panes: dict[str, Pane] = {}
+        self.watchers: set[asyncio.Queue] = set()
+
+    def snapshot(self) -> dict:
+        return {"panes": [pane.info() for pane in self.panes.values()], "cwd": self.cwd}
+
+    def broadcast(self) -> None:
+        for queue in self.watchers:
+            queue.put_nowait(self.snapshot())
+
+    # ---- 문지기: 이 컴퓨터의, 이 화면에서 온 요청만 받는다 ----
+
+    @web.middleware
+    async def guard(self, request: web.Request, handler):
+        hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        if request.host not in hosts:
+            raise web.HTTPForbidden(text="허용되지 않은 주소입니다.")
+        origin = request.headers.get("Origin")
+        if origin and origin not in {f"http://{host}" for host in hosts}:
+            raise web.HTTPForbidden(text="다른 사이트에서 온 요청입니다.")
+        if request.path.startswith("/hook/"):
+            given, expected = request.headers.get("X-Deck-Token", ""), self.hook_token
+        elif request.path == "/login":
+            given, expected = request.query.get("t", ""), self.token
+        else:
+            given, expected = request.cookies.get(f"deck_{self.port}", ""), self.token
+        if not secrets.compare_digest(given.encode(), expected.encode()):
+            raise web.HTTPForbidden(text="터미널에 나온 주소로 다시 열어 주세요.")
+        response = await handler(request)
+        if not response.prepared:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+            )
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def login(self, request: web.Request):
+        response = web.Response(status=302, headers={"Location": "/"})
+        response.set_cookie(f"deck_{self.port}", self.token, httponly=True, samesite="Strict")
+        return response
+
+    async def index(self, request: web.Request):
+        return web.FileResponse(STATIC / "index.html")
+
+    def pane(self, request: web.Request) -> Pane:
+        pane = self.panes.get(request.match_info["id"])
+        if pane is None:
+            raise web.HTTPNotFound(text="없는 세션입니다.")
+        return pane
+
+    async def create(self, request: web.Request):
+        body = await request.json()
+        resume, fork = None, False
+        cwd = Path(str(body.get("cwd") or self.cwd)).expanduser()
+        if body.get("resume"):
+            sessions = await asyncio.to_thread(library.past_sessions)
+            session = next((s for s in sessions if s["id"] == body["resume"]), None)
+            if session is None:
+                raise web.HTTPNotFound(text="저장된 대화를 찾을 수 없습니다.")
+            resume, cwd = session["id"], Path(session["cwd"])
+            # 같은 대화를 두 곳에서 쓰면 내용이 빠질 수 있다. 이미 켜져 있으면 복사본으로 연다.
+            active = await asyncio.to_thread(library.active_ids, self.claude, clean_env())
+            fork = resume in active or resume in self.open_ids()
+        if not cwd.is_dir():
+            raise web.HTTPBadRequest(text=f"폴더가 없습니다: {cwd}")
+        pane = Pane(self, str(cwd.resolve()), resume, fork)
+        self.panes[pane.id] = pane
+        self.broadcast()
+        return web.json_response(pane.info())
+
+    def open_ids(self) -> set[str]:
+        return {
+            pane.session_id
+            for pane in self.panes.values()
+            if pane.session_id and pane.status != "ended"
+        }
+
+    async def sessions(self, request: web.Request):
+        past, active = await asyncio.gather(
+            asyncio.to_thread(library.past_sessions),
+            asyncio.to_thread(library.active_ids, self.claude, clean_env()),
+        )
+        here = self.open_ids()
+        return web.json_response(
+            [s | {"elsewhere": s["id"] in active} for s in past if s["id"] not in here]
+        )
+
+    async def folders(self, request: web.Request):
+        path = Path(request.query.get("path") or self.cwd).expanduser()
+        try:
+            return web.json_response(await asyncio.to_thread(library.folders, path.resolve()))
+        except (FileNotFoundError, NotADirectoryError):
+            raise web.HTTPNotFound(text=f"폴더가 없습니다: {path}") from None
+        except PermissionError:
+            raise web.HTTPForbidden(text=f"이 폴더를 볼 권한이 없습니다: {path}") from None
+
+    async def make_folder(self, request: web.Request):
+        body = await request.json()
+        parent, name = Path(str(body.get("parent") or "")), str(body.get("name") or "")
+        if not parent.is_absolute():
+            raise web.HTTPBadRequest(text="어디에 만들지 알 수 없습니다.")
+        try:
+            path = await asyncio.to_thread(library.make_folder, parent, name)
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from None
+        except FileExistsError:
+            raise web.HTTPConflict(text=f"같은 이름이 이미 있습니다: {name.strip()}") from None
+        except FileNotFoundError:
+            raise web.HTTPNotFound(text=f"폴더가 없습니다: {parent}") from None
+        except PermissionError:
+            raise web.HTTPForbidden(text=f"여기에 폴더를 만들 권한이 없습니다: {parent}") from None
+        except OSError as error:
+            raise web.HTTPBadRequest(text=f"폴더를 만들지 못했습니다: {error.strerror}") from None
+        return web.json_response({"path": str(path)})
+
+    async def close(self, request: web.Request):
+        pane = self.pane(request)
+        del self.panes[pane.id]
+        await asyncio.to_thread(pane.terminal.stop)
+        self.broadcast()
+        return web.json_response({})
+
+    async def hook(self, request: web.Request):
+        self.pane(request).on_hook(await request.json())
+        return web.json_response({})
+
+    async def pump(self, request: web.Request, queues: set, first, on_text=None):
+        """큐에 쌓인 것을 웹소켓으로 보내고, 받은 글은 on_text에 넘긴다."""
+        socket = web.WebSocketResponse(heartbeat=30, max_msg_size=8 * 1024 * 1024)
+        await socket.prepare(request)
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(first)
+        queues.add(queue)
+
+        async def send():
+            while True:
+                item = await queue.get()
+                if isinstance(item, bytes):
+                    await socket.send_bytes(item)
+                else:
+                    await socket.send_json(item)
+
+        sender = asyncio.create_task(send())
+        try:
+            async for message in socket:
+                if message.type == WSMsgType.TEXT and on_text:
+                    on_text(json.loads(message.data))
+        finally:
+            queues.discard(queue)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        return socket
+
+    async def pane_socket(self, request: web.Request):
+        pane = self.pane(request)
+
+        def on_text(message: dict) -> None:
+            if "input" in message:
+                pane.terminal.write(message["input"])
+            elif "rows" in message:
+                pane.resize(int(message["rows"]), int(message["cols"]))
+
+        return await self.pump(request, pane.viewers, bytes(pane.output), on_text)
+
+    async def events(self, request: web.Request):
+        return await self.pump(request, self.watchers, self.snapshot())
+
+    async def ask(self, request: web.Request):
+        pane = self.pane(request)
+        body = await request.json()
+        mode = "light" if body.get("mode") == "light" else "context"
+        selection = str(body.get("selection", ""))[:8000]
+        question = str(body.get("question", ""))[:8000]
+        history = [
+            {"q": str(turn["q"])[:4000], "a": str(turn["a"])[:8000]}
+            for turn in body.get("history", [])[-6:]
+        ]
+
+        saved = bool(pane.transcript and pane.transcript.exists())
+        if mode == "context" and not saved:
+            raise web.HTTPConflict(text="이 세션에는 아직 저장된 대화가 없습니다.")
+        context = ""
+        if mode == "light" and saved:
+            messages = await asyncio.to_thread(side.assistant_messages, pane.transcript)
+            context = side.surrounding(selection, messages)
+
+        prompt = side.build_prompt(selection, question, history, context)
+        command = side.build_command(self.claude, mode, pane.session_id or "")
+        response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+        await response.prepare(request)
+        stream = side.ask(command, prompt, pane.cwd, clean_env())
+        try:
+            async for item in stream:
+                await response.write(json.dumps(item).encode() + b"\n")
+        finally:
+            await stream.aclose()  # 창을 닫거나 "멈춤"을 누르면 프로세스도 끝낸다
+        return response
+
+    async def shutdown(self, app: web.Application) -> None:
+        panes = list(self.panes.values())
+        for pane in panes:
+            pane.terminal.stop()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and any(p.terminal.alive() for p in panes):
+            await asyncio.sleep(0.05)
+        for pane in panes:
+            pane.terminal.stop(force=True)
+
+    def app(self) -> web.Application:
+        app = web.Application(middlewares=[self.guard], client_max_size=1024 * 1024)
+        app.add_routes(
+            [
+                web.get("/login", self.login),
+                web.get("/", self.index),
+                web.get("/api/sessions", self.sessions),
+                web.get("/api/folders", self.folders),
+                web.post("/api/folders", self.make_folder),
+                web.post("/api/panes", self.create),
+                web.delete("/api/panes/{id}", self.close),
+                web.post("/api/panes/{id}/ask", self.ask),
+                web.get("/ws/events", self.events),
+                web.get("/ws/panes/{id}", self.pane_socket),
+                web.post("/hook/{id}", self.hook),
+                web.static("/static", STATIC),
+            ]
+        )
+        app.on_cleanup.append(self.shutdown)
+        return app
+
+
+def main() -> None:
+    if system.WINDOWS:  # Git Bash처럼 출력이 파이프로 이어진 창에서도 한글이 깨지지 않게
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(prog="totalsession", description="Claude Code 여러 세션을 한 창에서")
+    parser.add_argument("folder", nargs="?", default=".", help="세션을 열 기본 폴더")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
+    args = parser.parse_args()
+
+    claude = system.find_claude()
+    if not claude:
+        sys.exit("claude 명령을 찾을 수 없습니다. Claude Code를 먼저 설치해 주세요.")
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.is_dir():
+        sys.exit(f"폴더가 없습니다: {folder}")
+
+    deck = Deck([claude], args.port, str(folder))
+    url = f"http://127.0.0.1:{args.port}/login?t={deck.token}"
+
+    def ready(*_):
+        print(f"\n  totalsession 주소 (다른 사람에게 보여 주지 마세요)\n  {url}\n\n  끄기: Ctrl+C", flush=True)
+        if not args.no_open:
+            webbrowser.open(url)
+
+    try:
+        web.run_app(
+            deck.app(), host="127.0.0.1", port=args.port, print=ready,
+            access_log=None, handler_cancellation=True, shutdown_timeout=1,
+        )  # fmt: skip
+    except OSError as error:
+        sys.exit(f"{args.port}번 포트를 쓸 수 없습니다. --port 로 다른 번호를 주세요. ({error})")

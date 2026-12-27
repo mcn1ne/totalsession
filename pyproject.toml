@@ -1,0 +1,24 @@
+[project]
+name = "totalsession"
+version = "0.1.0"
+description = "Claude Code 여러 세션을 한 창에서 보고, 모르는 말을 드래그해 곁질문하기"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "src/totalsession/static/vendor/LICENSE-xterm"]
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.14.5",
+    "pywinpty>=3.1.2 ; sys_platform == 'win32'",
+]
+
+[project.scripts]
+totalsession = "totalsession.server:main"
+
+[build-system]
+requires = ["uv_build>=0.11.21,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

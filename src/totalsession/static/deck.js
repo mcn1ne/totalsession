@@ -1,0 +1,465 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const make = (tag, className, text) => {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+};
+const STATUS = {
+  starting: "켜는 중", ready: "준비됨", working: "작업 중", waiting: "답을 기다림",
+  done: "답변 끝남", error: "오류로 멈춤", ended: "꺼짐",
+};
+const socketUrl = (path) => `ws://${location.host}${path}`;
+const load = (key, fallback) => {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+};
+
+function notify(text) {
+  $("notice").textContent = text;
+  clearTimeout(notify.timer);
+  notify.timer = setTimeout(() => { $("notice").textContent = ""; }, 8000);
+}
+
+async function api(method, path, body) {
+  const response = await fetch(path, { method, body: body && JSON.stringify(body) });
+  if (!response.ok) throw new Error(await response.text());
+  return response;
+}
+
+// ---- 세션 칸 ----
+
+const panes = new Map();
+let startFolder = "";
+
+const MAC = /Mac/.test(navigator.platform);
+
+// Windows·Linux: Ctrl+V는 붙여넣기, 글을 골랐을 때 Ctrl+C는 복사로 쓴다. false를 돌려주면 브라우저가 처리한다.
+function copyOrPaste(event, term) {
+  if (!event.ctrlKey || event.altKey || event.shiftKey) return true;
+  if (event.code === "KeyV") return false;
+  if (event.code !== "KeyC" || !term.hasSelection()) return true;
+  // 복사한 뒤 고른 것을 풀어야 다음 Ctrl+C가 Claude에게 간다
+  if (event.type === "keydown") setTimeout(() => term.clearSelection());
+  return false;
+}
+
+function addPane(info) {
+  const root = make("section", "pane");
+  root.dataset.pane = info.id;
+  const head = make("div", "pane-head");
+  const name = make("span", "name", folderName(info.cwd));
+  name.title = info.cwd;
+  const status = make("span", "status");
+  const close = make("button", "", "닫기");
+  head.append(name, status, close);
+  const holder = make("div", "term");
+  root.append(head, holder);
+  $("panes").append(root);
+
+  const term = new Terminal({
+    fontFamily: 'Menlo, "D2Coding", Consolas, "Apple SD Gothic Neo", "Malgun Gothic", monospace',
+    fontSize: 13,
+    scrollback: 10000,
+    ...(info.windows_build && { windowsPty: { backend: "conpty", buildNumber: info.windows_build } }),
+    macOptionClickForcesSelection: true, // Claude가 마우스를 쓰는 화면에서도 Option+드래그로 고를 수 있다
+    theme: { background: "#16191d", foreground: "#e4e7ea", selectionBackground: "#3f6b59" },
+  });
+  if (!MAC) term.attachCustomKeyEventHandler((event) => copyOrPaste(event, term));
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(holder);
+
+  const pane = { id: info.id, root, status, term, name: folderName(info.cwd), label: name };
+  panes.set(info.id, pane);
+
+  const socket = new WebSocket(socketUrl(`/ws/panes/${info.id}`));
+  socket.binaryType = "arraybuffer";
+  pane.socket = socket;
+  const send = (message) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
+  const resize = () => { fit.fit(); send({ rows: term.rows, cols: term.cols }); };
+
+  let replaying = true;
+  socket.onopen = () => {
+    fit.fit();
+    // 크기를 한 번 바꿨다 되돌리면 Claude가 화면을 새로 그린다 (새로고침 뒤 깨짐 방지)
+    send({ rows: Math.max(2, term.rows - 1), cols: term.cols });
+    setTimeout(resize, 150);
+  };
+  socket.onmessage = (event) => {
+    // 다시 그리는 옛 출력 속 질문에 화면이 또 대답하지 않도록, 첫 묶음 동안은 입력을 막는다
+    const first = replaying;
+    term.write(new Uint8Array(event.data), () => { if (first) replaying = false; });
+  };
+  term.onData((data) => { if (!replaying) send({ input: data }); });
+  term.onBinary((data) => { if (!replaying) send({ input: data }); });
+
+  pane.observer = new ResizeObserver(() => {
+    clearTimeout(pane.resizing);
+    pane.resizing = setTimeout(resize, 60);
+  });
+  pane.observer.observe(holder);
+
+  holder.addEventListener("mouseup", (event) => {
+    setTimeout(() => {
+      const selection = term.getSelection().trim();
+      if (selection) openPop(pane, selection, event.clientX, event.clientY);
+    });
+  });
+  close.onclick = () => {
+    if (confirm("이 세션을 끌까요? 대화 기록은 남아서 왼쪽 ‘이전 대화’에서 다시 열 수 있습니다.")) {
+      api("DELETE", `/api/panes/${info.id}`).catch((error) => notify(error.message));
+    }
+  };
+  return pane;
+}
+
+function render(state) {
+  const alive = new Set(state.panes.map((info) => info.id));
+  for (const [id, pane] of panes) {
+    if (alive.has(id)) continue;
+    pane.observer.disconnect();
+    pane.socket.close();
+    pane.term.dispose();
+    pane.root.remove();
+    panes.delete(id);
+  }
+  for (const info of state.panes) {
+    const pane = panes.get(info.id) || addPane(info);
+    pane.root.dataset.status = info.status;
+    pane.status.textContent = STATUS[info.status] || info.status;
+    pane.label.textContent = info.title ? `${pane.name} · ${info.title}` : pane.name;
+  }
+  const columns = Math.ceil(Math.sqrt(panes.size)) || 1;
+  $("panes").style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  const waiting = state.panes.filter((info) => info.status === "waiting").length;
+  document.title = waiting ? `(${waiting}) totalsession` : "totalsession";
+  startFolder = state.cwd;
+  showOpen(state.panes);
+  focusWanted();
+  // 세션이 열리거나 닫히거나 번호가 바뀌면 이전 대화 목록도 달라진다
+  const key = state.panes.map((info) => `${info.session_id}${info.status === "ended"}`).join();
+  if (key !== render.key) { render.key = key; loadPast(); }
+}
+
+function watch() {
+  const socket = new WebSocket(socketUrl("/ws/events"));
+  socket.onmessage = (event) => render(JSON.parse(event.data));
+  socket.onclose = () => notify("서버와 연결이 끊겼습니다. totalsession을 다시 켠 뒤 새 주소로 열어 주세요.");
+}
+
+async function create(body) {
+  const { id } = await (await api("POST", "/api/panes", body)).json();
+  wanted = id;
+  focusWanted();
+}
+
+// ---- 왼쪽 목록 ----
+
+let wanted = null; // 방금 연 세션. 칸이 생기면 그리로 간다
+
+function focusWanted() {
+  const pane = panes.get(wanted);
+  if (!pane || $("picker").open) return; // 폴더 창이 떠 있는 동안에는 칸에 글을 쓸 수 없다
+  wanted = null;
+  pane.root.scrollIntoView({ block: "nearest" });
+  pane.term.focus();
+}
+
+const folderName = (path) => path.split(/[\\/]/).pop() || path; // Windows 주소는 \ 로 나뉜다
+
+function when(seconds) {
+  const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
+  if (minutes < 1) return "방금";
+  if (minutes < 60) return `${minutes}분 전`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}시간 전`;
+  return new Date(seconds * 1000).toLocaleDateString("ko", { month: "long", day: "numeric" });
+}
+
+function listItem(title, meta, tooltip, onclick) {
+  const row = make("li");
+  const button = make("button", "item");
+  button.type = "button";
+  button.title = tooltip;
+  button.append(make("span", "title", title), make("span", "meta", meta));
+  button.onclick = onclick;
+  row.append(button);
+  return row;
+}
+
+function fill(list, rows, emptyText) {
+  list.replaceChildren(...(rows.length ? rows : [make("li", "empty", emptyText)]));
+}
+
+function showOpen(infos) {
+  fill($("open"), infos.map((info) => {
+    const row = listItem(info.title || "새 대화", `${STATUS[info.status]} · ${folderName(info.cwd)}`, info.cwd,
+      () => { wanted = info.id; focusWanted(); });
+    row.firstChild.dataset.status = info.status;
+    row.firstChild.dataset.pane = info.id;
+    return row;
+  }), "열린 세션이 없습니다.");
+  markCurrent();
+}
+
+function markCurrent() {
+  const id = document.activeElement?.closest?.(".pane")?.dataset.pane;
+  for (const button of $("open").querySelectorAll(".item")) {
+    button.classList.toggle("current", button.dataset.pane === id);
+  }
+}
+
+async function loadPast() {
+  try {
+    const sessions = await (await api("GET", "/api/sessions")).json();
+    fill($("past"), sessions.map((session) => listItem(
+      session.title || "제목 없음",
+      `${session.elsewhere ? "다른 곳에서 열림" : when(session.modified)} · ${folderName(session.cwd)}`,
+      session.cwd,
+      () => openPast(session),
+    )), "저장된 대화가 없습니다.");
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+async function openPast(session) {
+  if (openPast.busy) return; // 두 번 눌러도 하나만 연다
+  if (session.elsewhere && !confirm("이 대화는 다른 곳에서 이미 열려 있습니다. 두 곳에서 함께 쓰면 내용이 빠질 수 있어서, 복사본으로 엽니다. 계속할까요?")) return;
+  openPast.busy = true;
+  try { await create({ resume: session.id }); } catch (error) { notify(error.message); }
+  openPast.busy = false;
+}
+
+// ---- 폴더 고르기 ----
+
+let folder = "";
+
+async function visit(path) {
+  $("picker-error").textContent = "";
+  try {
+    const found = await (await api("GET", `/api/folders?path=${encodeURIComponent(path)}`)).json();
+    folder = found.path;
+    $("path").value = found.path;
+    $("up").disabled = !found.parent;
+    $("up").onclick = () => visit(found.parent);
+    const drives = found.drives.filter((drive) => drive !== found.path);
+    fill($("folders"), [...drives.map((drive) => folderButton(drive, () => visit(drive))), ...found.folders.map((name) => {
+      const inside = `${found.path === "/" ? "" : found.path}/${name}`;
+      return folderButton(name, () => visit(inside));
+    })], "안에 다른 폴더가 없습니다.");
+    $("folders").scrollTop = 0;
+    return true;
+  } catch (error) {
+    $("picker-error").textContent = error.message;
+    return false;
+  }
+}
+
+function folderButton(text, onclick) {
+  const row = make("li");
+  const button = make("button", "item", text);
+  button.type = "button";
+  button.onclick = onclick;
+  row.append(button);
+  return row;
+}
+
+// 지금 보고 있는 폴더 안에 새 폴더를 만들고 그 안으로 들어간다
+async function makeFolder() {
+  if (!(await settle())) return false;
+  try {
+    const body = { parent: folder, name: $("folder-name").value };
+    const made = await (await api("POST", "/api/folders", body)).json();
+    $("folder-name").value = "";
+    return await visit(made.path);
+  } catch (error) {
+    $("picker-error").textContent = error.message;
+    return false;
+  }
+}
+
+// 주소를 고쳐 쓰고 이동을 누르지 않았어도 그 폴더를 쓴다
+async function settle() {
+  const typed = $("path").value.trim();
+  return typed === folder || visit(typed);
+}
+
+async function pick() {
+  $("folder-name").value = "";
+  const recent = load("recent", []);
+  $("recent-box").hidden = !recent.length;
+  $("recent").replaceChildren(...recent.slice(0, 4).map((path) => folderButton(path, () => visit(path))));
+  $("picker").showModal();
+  if (!(await visit(recent[0] || startFolder))) await visit(startFolder);
+  $("start").focus();
+}
+
+async function start() {
+  // 새 폴더 이름을 써 두고 바로 시작을 누르면, 만들고 나서 그 안에서 연다
+  if (!(await ($("folder-name").value.trim() ? makeFolder() : settle()))) return;
+  try {
+    await create({ cwd: folder });
+    const recent = [folder, ...load("recent", []).filter((path) => path !== folder)].slice(0, 8);
+    localStorage.setItem("recent", JSON.stringify(recent));
+    $("picker").close();
+    focusWanted();
+  } catch (error) {
+    $("picker-error").textContent = error.message;
+  }
+}
+
+// ---- 고른 글 옆에 뜨는 작은 창 ----
+
+let picked = null;
+
+function openPop(pane, selection, x, y) {
+  picked = { pane, selection };
+  const pop = $("pop");
+  pop.hidden = false;
+  $("question").value = "";
+  const box = pop.getBoundingClientRect();
+  pop.style.left = `${Math.max(8, Math.min(x, innerWidth - box.width - 8))}px`;
+  pop.style.top = `${y + 14 + box.height > innerHeight ? y - box.height - 10 : y + 14}px`;
+}
+
+function closePop() { $("pop").hidden = true; }
+
+function askPicked(question) {
+  if (!picked) return;
+  closePop();
+  showSide(true);
+  newCard(picked.pane, picked.selection, question);
+}
+
+// ---- 곁질문 카드 ----
+
+const tokens = (count) => count >= 10000 ? `${(count / 10000).toFixed(1)}만` : count.toLocaleString("ko");
+
+// 답변 글을 화면에 넣는다. HTML로 해석하지 않으므로 답변 속 태그가 실행되지 않는다.
+function showAnswer(element, text) {
+  element.replaceChildren(...text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).map((piece) => {
+    if (/^\*\*.+\*\*$/s.test(piece)) return make("strong", "", piece.slice(2, -2));
+    if (/^`.+`$/s.test(piece)) return make("code", "", piece.slice(1, -1));
+    return document.createTextNode(piece);
+  }));
+}
+
+function newCard(pane, selection, question) {
+  const card = make("details");
+  card.open = true;
+  const oneLine = selection.replace(/\s+/g, " ");
+  card.append(make("summary", "", oneLine.length > 60 ? `${oneLine.slice(0, 60)}…` : oneLine));
+  card.append(make("div", "from", `${pane.name} 세션에서`));
+  const turns = make("div");
+  const follow = make("form", "follow");
+  const input = make("input");
+  input.placeholder = "이어서 묻기";
+  input.setAttribute("aria-label", "이어서 묻기");
+  const button = make("button", "", "묻기");
+  const remove = make("button", "", "지우기");
+  remove.type = "button";
+  follow.append(input, button, remove);
+  card.append(turns, follow);
+  $("cards").prepend(card);
+
+  const history = [];
+  let running = null;
+
+  async function run(text) {
+    running = new AbortController();
+    button.textContent = "멈춤";
+    const answer = make("div", "a", "생각하는 중…");
+    const usage = make("div", "usage");
+    turns.append(make("div", "q", text), answer, usage);
+    let full = "";
+    const fail = (message) => usage.after(make("div", "err", message));
+    const handle = (item) => {
+      if (item.text) { full += item.text; showAnswer(answer, full); }
+      if (item.error) fail(item.error);
+      if (item.usage) {
+        const { cached, fresh, output } = item.usage;
+        usage.textContent = `토큰: 캐시로 싸게 읽음 ${tokens(cached)} · 새로 읽음 ${tokens(fresh)} · 답변 ${tokens(output)}`;
+      }
+    };
+    try {
+      const response = await fetch(`/api/panes/${pane.id}/ask`, {
+        method: "POST",
+        signal: running.signal,
+        body: JSON.stringify({ selection, question: text, history, mode: $("mode").value }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let rest = "";
+      let finished = false;
+      while (!finished) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const lines = (rest + value).split("\n");
+        rest = lines.pop();
+        for (const line of lines.filter(Boolean)) {
+          const item = JSON.parse(line);
+          handle(item);
+          if (item.usage) finished = true; // 마지막 소식. 서버 뒤처리는 기다리지 않는다
+        }
+      }
+    } catch (error) {
+      fail(error.name === "AbortError" ? "멈췄습니다." : error.message);
+    }
+    if (full) history.push({ q: text, a: full }); else answer.remove();
+    running = null;
+    button.textContent = "묻기";
+  }
+
+  follow.onsubmit = (event) => {
+    event.preventDefault();
+    if (running) return; // 답이 나오는 중에 Enter를 눌러도 쓰던 글을 지우지 않는다
+    const text = input.value.trim();
+    if (text) { input.value = ""; run(text); }
+  };
+  button.onclick = (event) => {
+    if (running && event.detail > 0) { event.preventDefault(); running.abort(); } // Enter가 만든 클릭은 detail이 0
+  };
+  remove.onclick = () => { running?.abort(); card.remove(); };
+  run(question);
+}
+
+function showSide(open) {
+  $("side").hidden = !open;
+  $("toggle").textContent = open ? "곁질문 접기" : "곁질문 펼치기";
+  $("toggle").setAttribute("aria-expanded", String(open));
+}
+
+// ---- 시작 ----
+
+$("new").onclick = pick;
+$("go").onsubmit = (event) => { event.preventDefault(); visit($("path").value.trim()); };
+$("make").onsubmit = async (event) => {
+  event.preventDefault();
+  if (await makeFolder()) $("start").focus();
+};
+$("start").onclick = start;
+$("cancel").onclick = () => $("picker").close();
+$("toggle-list").onclick = () => {
+  const open = $("list").hidden;
+  $("list").hidden = !open;
+  $("toggle-list").textContent = open ? "목록 접기" : "목록 펼치기";
+  $("toggle-list").setAttribute("aria-expanded", String(open));
+};
+document.addEventListener("focusin", markCurrent);
+window.addEventListener("focus", loadPast);
+$("toggle").onclick = () => showSide($("side").hidden);
+$("mode").value = load("mode", "context");
+$("mode").onchange = () => localStorage.setItem("mode", JSON.stringify($("mode").value));
+$("explain").onclick = () => askPicked("고른 글이 무슨 뜻인지 설명해 주세요.");
+$("pop").onsubmit = (event) => {
+  event.preventDefault();
+  const text = $("question").value.trim();
+  if (text) askPicked(text);
+};
+document.addEventListener("mousedown", (event) => { if (!$("pop").contains(event.target)) closePop(); });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("pop").hidden) { event.stopPropagation(); event.preventDefault(); closePop(); }
+}, true);
+watch();

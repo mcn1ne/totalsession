@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>totalsession</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/vendor/xterm.css">
+<link rel="stylesheet" href="/static/deck.css">
+</head>
+<body>
+<header>
+  <button type="button" id="toggle-list" aria-expanded="true">목록 접기</button>
+  <span id="notice" role="status"></span>
+  <button type="button" id="toggle" aria-expanded="true">곁질문 접기</button>
+</header>
+<main>
+  <nav id="list" aria-label="세션 목록">
+    <button type="button" id="new">새 세션</button>
+    <h2>열린 세션</h2>
+    <ul id="open"></ul>
+    <h2>이전 대화</h2>
+    <ul id="past"></ul>
+  </nav>
+  <section id="panes" aria-label="Claude 세션"></section>
+  <aside id="side" aria-label="곁질문">
+    <div class="side-head">
+      <h2>곁질문</h2>
+      <label>방식
+        <select id="mode">
+          <option value="context">대화 전체 맥락</option>
+          <option value="light">가볍게 (이 답변만)</option>
+        </select>
+      </label>
+    </div>
+    <p id="hint">세션에서 모르는 글을 드래그하거나 낱말을 두 번 누르세요. 답은 여기에만 나오고, 원래 대화에는 남지 않습니다.</p>
+    <div id="cards"></div>
+  </aside>
+</main>
+<dialog id="picker" aria-labelledby="picker-title">
+  <h2 id="picker-title">어느 폴더에서 시작할까요?</h2>
+  <form id="go">
+    <button type="button" id="up">위로</button>
+    <input id="path" spellcheck="false" autocomplete="off" aria-label="폴더 주소">
+    <button type="submit">이동</button>
+  </form>
+  <p id="picker-error" class="err" role="alert"></p>
+  <div id="recent-box"><h3>최근에 쓴 폴더</h3><ul id="recent"></ul></div>
+  <h3>안에 있는 폴더</h3>
+  <ul id="folders"></ul>
+  <form id="make">
+    <input id="folder-name" spellcheck="false" autocomplete="off" placeholder="새 폴더 이름" aria-label="새 폴더 이름">
+    <button type="submit">새 폴더 만들기</button>
+  </form>
+  <div class="actions">
+    <button type="button" id="cancel">취소</button>
+    <button type="button" id="start">이 폴더에서 시작</button>
+  </div>
+</dialog>
+<form id="pop" hidden>
+  <button type="button" id="explain">이게 뭐예요?</button>
+  <input id="question" placeholder="직접 질문하기" autocomplete="off" aria-label="직접 질문하기">
+  <button type="submit">묻기</button>
+</form>
+<script src="/static/vendor/xterm.js"></script>
+<script src="/static/vendor/addon-fit.js"></script>
+<script src="/static/deck.js"></script>
+</body>
+</html>
