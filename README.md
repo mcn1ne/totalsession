@@ -4,7 +4,7 @@ Claude Code 세션 여러 개를 한 창에서 보고, 답변 속 모르는 말�
 
 ## 새 컴퓨터에 설치
 
-macOS에서 씁니다. Windows 10(1809)·11용 코드도 있지만 **실제 Windows에서는 아직 시험하지 못했습니다.** Claude 계정 정보는 이 프로젝트에 없고, 그 컴퓨터에서 로그인한 계정을 씁니다.
+macOS와 Windows 10(1809)·11에서 씁니다. Windows는 자동 테스트를 통과했지만, 실제 Claude에 로그인해 쓰는 것까지는 아직 확인하지 못했습니다. Claude 계정 정보는 이 프로젝트에 없고, 그 컴퓨터에서 로그인한 계정을 씁니다.
 
 1. [uv](https://docs.astral.sh/uv/getting-started/installation/)와 [Claude Code](https://code.claude.com/docs/en/setup)를 설치합니다. 이미 있다면 최신으로 올립니다 (Claude Code 2.1.295 이상).
 2. 터미널에서 `claude`를 한 번 실행해 로그인합니다.
