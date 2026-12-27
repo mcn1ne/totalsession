@@ -73,17 +73,17 @@ def past_sessions() -> list[dict]:
     return sorted(found, key=lambda session: session["modified"], reverse=True)
 
 
-def active_ids(claude: list[str], env: dict) -> set[str]:
-    """지금 이 컴퓨터에서 켜져 있는 모든 대화의 번호."""
+def active(claude: list[str], env: dict) -> dict[str, dict]:
+    """지금 이 컴퓨터에서 켜져 있는 모든 대화. 번호로 찾는다."""
     try:
         result = subprocess.run(
             [*claude, "agents", "--json"],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
             creationflags=system.NO_WINDOW,
         )  # fmt: skip
-        return {row["sessionId"] for row in json.loads(result.stdout) if row.get("sessionId")}
+        return {row["sessionId"]: row for row in json.loads(result.stdout) if row.get("sessionId")}
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
-        return set()
+        return {}
 
 
 def _hidden(entry: os.DirEntry) -> bool:

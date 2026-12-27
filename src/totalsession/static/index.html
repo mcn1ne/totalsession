@@ -12,15 +12,30 @@
 <header>
   <button type="button" id="toggle-list" aria-expanded="true">목록 접기</button>
   <span id="notice" role="status"></span>
+  <label id="theme-label">화면
+    <select id="theme">
+      <option value="auto">기기 설정</option>
+      <option value="light">데이</option>
+      <option value="dark">나이트</option>
+    </select>
+  </label>
   <button type="button" id="toggle" aria-expanded="true">곁질문 접기</button>
 </header>
 <main>
   <nav id="list" aria-label="세션 목록">
     <button type="button" id="new">새 세션</button>
-    <h2>열린 세션</h2>
-    <ul id="open"></ul>
-    <h2>이전 대화</h2>
-    <ul id="past"></ul>
+    <section id="open-box" aria-labelledby="open-title">
+      <h2 id="open-title">열린 세션 <span class="count" id="open-count"></span></h2>
+      <ul id="open"></ul>
+    </section>
+    <section id="past-box" aria-labelledby="past-title">
+      <h2 id="past-title">이전 대화 <span class="count" id="past-count"></span></h2>
+      <ul id="past"></ul>
+      <details id="hidden-box" hidden>
+        <summary id="hidden-title"></summary>
+        <ul id="hidden"></ul>
+      </details>
+    </section>
   </nav>
   <section id="panes" aria-label="Claude 세션"></section>
   <aside id="side" aria-label="곁질문">

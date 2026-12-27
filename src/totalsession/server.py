@@ -261,7 +261,7 @@ class Deck:
                 raise web.HTTPNotFound(text="저장된 대화를 찾을 수 없습니다.")
             resume, cwd = session["id"], Path(session["cwd"])
             # 같은 대화를 두 곳에서 쓰면 내용이 빠질 수 있다. 이미 켜져 있으면 복사본으로 연다.
-            active = await asyncio.to_thread(library.active_ids, self.claude, clean_env())
+            active = await self.active()
             fork = resume in active or resume in self.open_ids()
         if not cwd.is_dir():
             raise web.HTTPBadRequest(text=f"폴더가 없습니다: {cwd}")
@@ -269,6 +269,9 @@ class Deck:
         self.panes[pane.id] = pane
         self.broadcast()
         return web.json_response(pane.info())
+
+    async def active(self) -> dict[str, dict]:
+        return await asyncio.to_thread(library.active, self.claude, clean_env())
 
     async def create_from_terminal(self, request: web.Request):
         body = await request.json()
@@ -291,13 +294,14 @@ class Deck:
         }
 
     async def sessions(self, request: web.Request):
-        past, active = await asyncio.gather(
-            asyncio.to_thread(library.past_sessions),
-            asyncio.to_thread(library.active_ids, self.claude, clean_env()),
-        )
+        past, active = await asyncio.gather(asyncio.to_thread(library.past_sessions), self.active())
         here = self.open_ids()
         return web.json_response(
-            [s | {"elsewhere": s["id"] in active} for s in past if s["id"] not in here]
+            [
+                s | {"elsewhere": s["id"] in active, "busy": active.get(s["id"], {}).get("status") == "busy"}
+                for s in past
+                if s["id"] not in here
+            ]
         )
 
     async def folders(self, request: web.Request):

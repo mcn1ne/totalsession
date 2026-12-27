@@ -33,6 +33,31 @@ async function api(method, path, body) {
 const panes = new Map();
 let startFolder = "";
 
+// ---- 데이/나이트 ----
+
+const deviceDark = matchMedia("(prefers-color-scheme: dark)");
+const LIGHT_TERM = {
+  background: "#ffffff", foreground: "#1d2329", cursor: "#1d2329", cursorAccent: "#ffffff", selectionBackground: "#b5dcc9",
+  black: "#1d2329", red: "#b3372a", green: "#1c7050", yellow: "#8a5300", blue: "#2458a6", magenta: "#8a3a8f", cyan: "#0f6c78", white: "#5a6570",
+  brightBlack: "#6b7681", brightRed: "#c8483a", brightGreen: "#27835f", brightYellow: "#9c6206", brightBlue: "#3169bd", brightMagenta: "#9d4ba2", brightCyan: "#1b7e8b", brightWhite: "#1d2329",
+};
+const DARK_TERM = { background: "#16191d", foreground: "#e4e7ea", selectionBackground: "#3f6b59" };
+
+function termLook() {
+  const theme = load("theme", "auto");
+  const dark = theme === "auto" ? deviceDark.matches : theme === "dark";
+  // Claude가 어두운 화면용 색을 써도 밝은 바탕에서 읽히도록, 데이에서는 글자색을 자동으로 진하게 한다
+  return { theme: dark ? DARK_TERM : LIGHT_TERM, minimumContrastRatio: dark ? 1 : 4.5 };
+}
+
+function applyTheme() {
+  const theme = load("theme", "auto");
+  $("theme").value = theme;
+  if (theme === "auto") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  for (const pane of panes.values()) Object.assign(pane.term.options, termLook());
+}
+
 const MAC = /Mac/.test(navigator.platform);
 
 // Windows·Linux: Ctrl+V는 붙여넣기, 글을 골랐을 때 Ctrl+C는 복사로 쓴다. false를 돌려주면 브라우저가 처리한다.
@@ -64,7 +89,7 @@ function addPane(info) {
     scrollback: 10000,
     ...(info.windows_build && { windowsPty: { backend: "conpty", buildNumber: info.windows_build } }),
     macOptionClickForcesSelection: true, // Claude가 마우스를 쓰는 화면에서도 Option+드래그로 고를 수 있다
-    theme: { background: "#16191d", foreground: "#e4e7ea", selectionBackground: "#3f6b59" },
+    ...termLook(),
   });
   if (!MAC) term.attachCustomKeyEventHandler((event) => copyOrPaste(event, term));
   const fit = new FitAddon.FitAddon();
@@ -79,8 +104,14 @@ function addPane(info) {
   pane.socket = socket;
   const send = (message) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
   // 화면 크기는 서버가 정한다. 여러 창이 함께 볼 때는 지금 쓰는 창에 맞춘다
-  const resize = (extra) => {
+  const measure = () => {
+    holder.classList.remove("larger"); // 스크롤 막대 자리를 빼지 않고 잰다
     const size = fit.proposeDimensions();
+    holder.classList.toggle("larger", Boolean(size) && (term.rows > size.rows || term.cols > size.cols));
+    return size;
+  };
+  const resize = (extra) => {
+    const size = measure();
     if (size?.rows > 0 && size?.cols > 0) send({ rows: size.rows, cols: size.cols, ...extra });
   };
 
@@ -90,7 +121,7 @@ function addPane(info) {
   socket.onmessage = (event) => {
     if (typeof event.data === "string") {
       const { rows, cols } = JSON.parse(event.data);
-      if (rows) term.resize(cols, rows);
+      if (rows) { term.resize(cols, rows); measure(); }
       return;
     }
     // 다시 그리는 옛 출력 속 질문에 화면이 또 대답하지 않도록, 첫 묶음 동안은 입력을 막는다
@@ -197,33 +228,74 @@ function fill(list, rows, emptyText) {
   list.replaceChildren(...(rows.length ? rows : [make("li", "empty", emptyText)]));
 }
 
+let elsewhere = []; // 다른 터미널에서 켜져 있는 대화
+
 function showOpen(infos) {
-  fill($("open"), infos.map((info) => {
+  showOpen.infos = infos;
+  const outside = elsewhere.map((session) => listItem(session.title || "제목 없음",
+    `${session.busy ? "터미널에서 답변 중" : "터미널에서 열림"} · ${folderName(session.cwd)}`, session.cwd,
+    () => openPast(session)));
+  $("open-count").textContent = infos.length + outside.length || "";
+  fill($("open"), [...infos.map((info) => {
     const row = listItem(info.title || "새 대화", `${STATUS[info.status]} · ${folderName(info.cwd)}`, info.cwd,
       () => { wanted = info.id; focusWanted(); });
     row.firstChild.dataset.status = info.status;
     row.firstChild.dataset.pane = info.id;
     return row;
-  }), "열린 세션이 없습니다.");
+  }), ...outside], "열린 세션이 없습니다.");
   markCurrent();
 }
 
 function markCurrent() {
   const id = document.activeElement?.closest?.(".pane")?.dataset.pane;
   for (const button of $("open").querySelectorAll(".item")) {
-    button.classList.toggle("current", button.dataset.pane === id);
+    button.classList.toggle("current", Boolean(id) && button.dataset.pane === id);
   }
+}
+
+// 숨긴 대화는 목록에서만 빠진다. 기록 파일은 건드리지 않는다
+function setHidden(id, hide) {
+  const known = new Set(loadPast.sessions.map((session) => session.id));
+  const kept = load("hidden", []).filter((other) => other !== id && known.has(other));
+  localStorage.setItem("hidden", JSON.stringify(hide ? [...kept, id] : kept));
+  showPast();
+}
+
+function showPast() {
+  elsewhere = loadPast.sessions.filter((session) => session.elsewhere);
+  showOpen(showOpen.infos || []);
+  const past = loadPast.sessions.filter((session) => !session.elsewhere);
+  const hidden = new Set(load("hidden", []));
+  const row = (session) => {
+    const isHidden = hidden.has(session.id);
+    const title = session.title || "제목 없음";
+    const item = listItem(title, `${when(session.modified)} · ${folderName(session.cwd)}`, session.cwd, () => openPast(session));
+    const button = make("button", "side-button", isHidden ? "되돌리기" : "×");
+    button.type = "button";
+    button.title = isHidden ? "목록에 다시 보이기" : "목록에서 숨기기 (기록은 남습니다)";
+    button.setAttribute("aria-label", `${title}: ${button.title}`);
+    button.onclick = () => setHidden(session.id, !isHidden);
+    item.append(button);
+    return item;
+  };
+  const shown = past.filter((session) => !hidden.has(session.id));
+  const put = past.filter((session) => hidden.has(session.id));
+  $("past-count").textContent = shown.length || "";
+  fill($("past"), shown.map(row), "보이는 대화가 없습니다.");
+  $("hidden-box").hidden = !put.length;
+  $("hidden-title").textContent = `숨긴 대화 ${put.length}개`;
+  fill($("hidden"), put.map(row), "");
 }
 
 async function loadPast() {
   try {
     const sessions = await (await api("GET", "/api/sessions")).json();
-    fill($("past"), sessions.map((session) => listItem(
-      session.title || "제목 없음",
-      `${session.elsewhere ? "다른 곳에서 열림" : when(session.modified)} · ${folderName(session.cwd)}`,
-      session.cwd,
-      () => openPast(session),
-    )), "저장된 대화가 없습니다.");
+    // 바뀐 것이 없으면 그대로 둔다. 누르려던 단추가 새로 그려져 놓치지 않게 한다
+    const key = JSON.stringify([sessions, Math.floor(Date.now() / 60000)]);
+    if (key === loadPast.key) return;
+    loadPast.key = key;
+    loadPast.sessions = sessions;
+    showPast();
   } catch (error) {
     notify(error.message);
   }
@@ -231,7 +303,7 @@ async function loadPast() {
 
 async function openPast(session) {
   if (openPast.busy) return; // 두 번 눌러도 하나만 연다
-  if (session.elsewhere && !confirm("이 대화는 다른 곳에서 이미 열려 있습니다. 두 곳에서 함께 쓰면 내용이 빠질 수 있어서, 복사본으로 엽니다. 계속할까요?")) return;
+  if (session.elsewhere && !confirm("이 대화는 다른 터미널에서 열려 있습니다. 두 곳에서 함께 쓰면 내용이 빠질 수 있어서, 지금까지의 내용으로 복사본을 엽니다. 계속할까요?")) return;
   openPast.busy = true;
   try { await create({ resume: session.id }); } catch (error) { notify(error.message); }
   openPast.busy = false;
@@ -454,7 +526,11 @@ $("toggle-list").onclick = () => {
 };
 document.addEventListener("focusin", markCurrent);
 window.addEventListener("focus", loadPast);
+setInterval(() => { if (!document.hidden) loadPast(); }, 5000); // 터미널에서 새로 켠 대화도 보이게
 $("toggle").onclick = () => showSide($("side").hidden);
+deviceDark.addEventListener("change", applyTheme);
+$("theme").onchange = () => { localStorage.setItem("theme", JSON.stringify($("theme").value)); applyTheme(); };
+applyTheme();
 $("mode").value = load("mode", "context");
 $("mode").onchange = () => localStorage.setItem("mode", JSON.stringify($("mode").value));
 $("explain").onclick = () => askPicked("고른 글이 무슨 뜻인지 설명해 주세요.");
