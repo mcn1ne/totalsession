@@ -12,6 +12,13 @@ from aiohttp import ClientSession
 from totalsession import background
 
 
+def screen(output: bytes) -> str:
+    """색·커서 명령과 창 제목을 뺀, 화면에 보이는 글."""
+    output = re.sub(rb"\x1b\][^\x07\x1b]*(\x07|\x1b\\)?", b" ", output)
+    output = re.sub(rb"\x1b(\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])", b" ", output)
+    return " ".join(output.decode(errors="replace").split())
+
+
 async def main(port: int) -> None:
     token = background.running(port)
     assert token, "totalsession이 켜져 있지 않습니다"
@@ -24,11 +31,10 @@ async def main(port: int) -> None:
         try:
             async with asyncio.timeout(40), client.ws_connect(f"/ws/panes/{pane}") as socket:
                 await socket.send_json({"rows": 40, "cols": 120})
-                while b"Claude" not in seen:
+                while "Claude" not in screen(seen):
                     seen += (await socket.receive()).data
         finally:
-            text = re.sub(rb"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))", b" ", seen)
-            print(ascii(b" ".join(text.split()).decode(errors="replace"))[:600])
+            print(ascii(screen(seen))[:600])
             await client.delete(f"/api/panes/{pane}")
     print("OK")
 
