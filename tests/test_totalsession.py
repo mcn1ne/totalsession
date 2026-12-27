@@ -165,9 +165,9 @@ def test_make_folder(run_deck, tmp_path):
         made = await make(" 새 폴더 ")
         assert made.status == 200 and (await made.json())["path"] == str(tmp_path / "새 폴더")
         assert (tmp_path / "새 폴더").is_dir()
-        (tmp_path / "새 폴더" / "글.txt").write_text("그대로")
+        (tmp_path / "새 폴더" / "글.txt").write_text("그대로", encoding="utf-8")
         assert (await make("새 폴더")).status == 409
-        assert (tmp_path / "새 폴더" / "글.txt").read_text() == "그대로"
+        assert (tmp_path / "새 폴더" / "글.txt").read_text(encoding="utf-8") == "그대로"
         for bad in ("", " ", ".", "..", "../밖", "가/나", "a\0b", "가" * 300):
             assert (await make(bad)).status == 400, bad
         assert not (tmp_path.parent / "밖").exists()
