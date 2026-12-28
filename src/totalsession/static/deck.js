@@ -133,6 +133,48 @@ function addPane(info) {
     term.write(new Uint8Array(event.data), () => { if (first) replaying = false; });
   };
   term.onData((data) => { if (!replaying) send({ input: data }); });
+
+  // 파일을 끌어다 놓거나 그림을 붙여 넣으면 서버에 맡기고, 받은 주소를 입력 칸에 써 넣는다.
+  // 브라우저는 파일이 원래 있던 주소를 알려 주지 않아서 내용을 보내야 한다
+  const attach = async (files) => {
+    const paths = [];
+    for (const file of files) {
+      try {
+        const response = await fetch(`/api/panes/${info.id}/files?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file });
+        if (!response.ok) throw new Error(response.status === 413 ? "30MB보다 큽니다." : await response.text());
+        const { path } = await response.json();
+        paths.push(/\s/.test(path) ? `"${path}"` : path);
+      } catch (error) {
+        notify(`${file.name || "파일"}을 붙이지 못했습니다. ${error.message}`);
+      }
+    }
+    if (paths.length) term.paste(`${paths.join(" ")} `);
+    term.focus();
+  };
+  const carriesFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes("Files");
+  holder.addEventListener("dragover", (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    holder.classList.add("dropping");
+  });
+  holder.addEventListener("dragleave", (event) => {
+    if (!holder.contains(event.relatedTarget)) holder.classList.remove("dropping");
+  });
+  holder.addEventListener("drop", (event) => {
+    holder.classList.remove("dropping");
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    attach([...event.dataTransfer.files]);
+  });
+  // 글은 xterm이 붙이도록 두고, 그림이나 파일이 들어 있을 때만 가로챈다
+  holder.addEventListener("paste", (event) => {
+    const files = [...(event.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    attach(files);
+  }, true);
   term.onBinary((data) => { if (!replaying) send({ input: data }); });
 
   pane.observer = new ResizeObserver(() => {
@@ -574,6 +616,54 @@ $("toggle-list").onclick = () => {
   $("toggle-list").textContent = open ? "목록 접기" : "목록 펼치기";
   $("toggle-list").setAttribute("aria-expanded", String(open));
 };
+
+// 열린 세션과 이전 대화 사이의 손잡이: 끌거나 화살표 키로 높이를 나눈다. 두 번 누르면 처음대로
+function sizeLists(height) {
+  const list = $("list");
+  if (height == null) {
+    list.classList.remove("sized");
+    localStorage.removeItem("open-height");
+    return;
+  }
+  // 이전 대화가 최소한은 보이도록 남긴다
+  const most = list.getBoundingClientRect().bottom - $("open-box").getBoundingClientRect().top - 80;
+  const fitted = Math.round(Math.max(48, Math.min(height, most)));
+  list.style.setProperty("--open-height", `${fitted}px`);
+  list.classList.add("sized");
+  localStorage.setItem("open-height", JSON.stringify(fitted));
+}
+{
+  const split = $("list-split");
+  const drag = (event) => sizeLists(event.clientY - $("open-box").getBoundingClientRect().top - 5); // 손잡이 가운데를 잡는다
+  split.onpointerdown = (event) => {
+    event.preventDefault();
+    split.setPointerCapture(event.pointerId);
+    split.classList.add("dragging");
+    split.onpointermove = drag;
+  };
+  split.onpointerup = split.onpointercancel = () => {
+    split.classList.remove("dragging");
+    split.onpointermove = null;
+  };
+  split.ondblclick = () => sizeLists(null);
+  split.onkeydown = (event) => {
+    const step = { ArrowUp: -24, ArrowDown: 24 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    sizeLists($("open-box").getBoundingClientRect().height + step);
+  };
+  const saved = load("open-height", null);
+  if (typeof saved === "number") {
+    $("list").style.setProperty("--open-height", `${saved}px`);
+    $("list").classList.add("sized");
+  }
+}
+// 세션 밖에 파일을 놓쳐도 브라우저가 그 파일을 열어 화면이 바뀌지 않게 한다
+for (const type of ["dragover", "drop"]) {
+  window.addEventListener(type, (event) => {
+    if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault();
+  });
+}
 document.addEventListener("focusin", markSeen);
 window.addEventListener("focus", () => { markSeen(); loadPast(); });
 $("layout").value = load("layout", "split");

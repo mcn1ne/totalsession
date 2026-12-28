@@ -19,6 +19,11 @@ from . import attach, background, library, side, system
 STATIC = Path(__file__).parent / "static"
 HOOK = Path(__file__).parent / "hook.py"
 REPLAY_BYTES = 1_000_000
+UPLOAD_BYTES = 30 * 1024 * 1024  # 끌어다 놓거나 붙여 넣은 파일 하나의 크기 한도
+# 받은 파일을 두는 곳. 껐다 켜도 예전 대화의 주소가 통하도록 홈 폴더에 날짜별로 둔다
+UPLOADS = Path.home() / ".totalsession" / "uploads"
+UPLOAD_DAYS = 7  # 이보다 오래된 파일은 지운다
+SWEEP_SECONDS = 6 * 60 * 60
 DEFAULT_PORT = 8765
 # Claude Code 안에서 totalsession을 켰을 때, 바깥 세션의 표시가 새 세션에 섞이지 않게 뺀다.
 OUTER_SESSION_ENV = (
@@ -57,6 +62,23 @@ AUTOMATIC = re.compile(
 
 def clean_env(env: dict | None = None) -> dict:
     return {key: value for key, value in (env or os.environ).items() if key not in OUTER_SESSION_ENV}
+
+
+def sweep_uploads(now: float | None = None) -> None:
+    """받아 둔 지 오래된 파일을 지운다. 폴더 이름이 아니라 파일이 쓰인 때를 본다."""
+    cutoff = (now or time.time()) - UPLOAD_DAYS * 24 * 60 * 60
+    try:
+        days = [entry for entry in os.scandir(UPLOADS) if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return  # 아직 받은 파일이 없다
+    for day in days:
+        try:
+            for entry in os.scandir(day.path):
+                if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                    os.unlink(entry.path)
+            os.rmdir(day.path)  # 비었을 때만 지워진다
+        except OSError:
+            continue
 
 
 def hook_settings() -> str:
@@ -332,6 +354,34 @@ class Deck:
             raise web.HTTPBadRequest(text=f"폴더를 만들지 못했습니다: {error.strerror}") from None
         return web.json_response({"path": str(path)})
 
+    async def upload(self, request: web.Request):
+        """화면에 끌어다 놓거나 붙여 넣은 파일을 받아 두고 주소를 돌려준다.
+
+        브라우저는 파일이 원래 있던 주소를 알려 주지 않는다. 그래서 내용을 받아 UPLOADS에 두고,
+        화면이 그 주소를 Claude의 입력 칸에 써 넣는다.
+        """
+        self.pane(request)  # 없는 세션이면 받지 않는다
+        # 이름은 주소의 일부가 되므로 폴더 표시와 띄어쓰기, 터미널이 다르게 읽을 글자를 뺀다
+        name = re.sub(r"[^\w.-]+", "_", Path(request.query.get("name", "")).name).strip("._")[-80:]
+        folder = UPLOADS / time.strftime("%Y-%m-%d")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)  # 화면 캡처가 들어오므로 나만 보게 한다
+        path = folder / f"{secrets.token_hex(3)}-{name or 'file'}"
+        size = 0
+        try:
+            with path.open("xb") as file:
+                async for chunk in request.content.iter_chunked(256 * 1024):
+                    size += len(chunk)
+                    if size > UPLOAD_BYTES:
+                        raise web.HTTPRequestEntityTooLarge(UPLOAD_BYTES, size)
+                    file.write(chunk)
+        except BaseException:
+            path.unlink(missing_ok=True)  # 받다 만 파일은 남기지 않는다
+            raise
+        if not size:
+            path.unlink(missing_ok=True)
+            raise web.HTTPBadRequest(text="빈 파일입니다.")
+        return web.json_response({"path": str(path)})
+
     async def close(self, request: web.Request):
         pane = self.pane(request)
         del self.panes[pane.id]
@@ -435,6 +485,19 @@ class Deck:
             pane.terminal.stop(force=True)
         background.forget(self.port, self.token)
 
+    async def keep_tidy(self, app: web.Application):
+        """켤 때와 그 뒤 몇 시간마다 오래된 파일을 치운다. 며칠씩 켜 두어도 쌓이지 않는다."""
+
+        async def sweep():
+            while True:
+                await asyncio.to_thread(sweep_uploads)
+                await asyncio.sleep(SWEEP_SECONDS)
+
+        task = asyncio.create_task(sweep())
+        yield
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     def app(self) -> web.Application:
         app = web.Application(middlewares=[self.guard], client_max_size=1024 * 1024)
         app.add_routes(
@@ -448,6 +511,7 @@ class Deck:
                 web.post("/api/claude", self.create_from_terminal),
                 web.delete("/api/panes/{id}", self.close),
                 web.post("/api/panes/{id}/ask", self.ask),
+                web.post("/api/panes/{id}/files", self.upload),
                 web.post("/api/quit", self.quit),
                 web.get("/ws/events", self.events),
                 web.get("/ws/panes/{id}", self.pane_socket),
@@ -455,6 +519,7 @@ class Deck:
                 web.static("/static", STATIC),
             ]
         )
+        app.cleanup_ctx.append(self.keep_tidy)
         app.on_cleanup.append(self.shutdown)
         return app
 

@@ -43,11 +43,18 @@ main { flex: 1; min-height: 0; display: flex; }
 .pane:focus-within .pane-head { background: var(--focus); }
 .term { flex: 1; min-height: 0; padding: 6px 0 4px 10px; overflow: hidden; }
 .term.larger { overflow: auto; } /* 다른 창에 맞춘 큰 화면은 밀어서 본다 */
+.term.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; } /* 파일을 놓을 수 있는 자리 */
 
 #list { width: 270px; flex: none; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px 10px; background: var(--sunken); border-right: 1px solid var(--line); }
 #list section { min-height: 0; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
 #open-box { flex: 0 1 auto; max-height: 50%; border-color: var(--accent) !important; }
 #past-box { flex: 0 1 auto; }
+/* 두 목록 사이의 손잡이. 높이를 정하면 열린 세션은 그 높이, 이전 대화는 남은 자리를 쓴다 */
+#list.sized #open-box { flex: 0 1 var(--open-height); min-height: 48px; max-height: none; }
+#list.sized #past-box { flex: 1 1 0; min-height: 48px; }
+#list-split { flex: none; height: 10px; margin: -10px 0; cursor: row-resize; touch-action: none; display: grid; place-items: center; border-radius: 5px; }
+#list-split::before { content: ""; width: 36px; height: 3px; border-radius: 2px; background: var(--line); }
+#list-split:hover::before, #list-split:focus-visible::before, #list-split.dragging::before { background: var(--accent); }
 #list h2 { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; margin: 0; padding: 7px 10px; background: var(--raised); color: var(--muted); }
 #open-box h2 { background: var(--accent); color: var(--on-accent); }
 .count { font-variant-numeric: tabular-nums; }

@@ -2,12 +2,13 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 from aiohttp import ClientSession, web
 
-from totalsession import background, library, side, system
+from totalsession import background, library, server, side, system
 from totalsession.server import Deck
 
 # 운영체제와 관계없이 돌도록 가짜 claude를 파이썬으로 쓴다
@@ -60,7 +61,8 @@ def test_context_command_never_writes_to_original():
 
 
 @pytest.fixture
-def run_deck(tmp_path, unused_port=18765):
+def run_deck(tmp_path, monkeypatch, unused_port=18765):
+    monkeypatch.setattr(server, "UPLOADS", tmp_path / "uploads")  # 진짜 홈 폴더는 건드리지 않는다
     fake = tmp_path / "claude.py"
     fake.write_text(FAKE, encoding="utf-8")
 
@@ -229,6 +231,52 @@ def test_hook_script_reports_korean_paths(run_deck, tmp_path):
         assert (pane.title, pane.status, pane.transcript) == ("제목", "done", transcript)
 
     run_deck(scenario)
+
+
+def test_dropped_files_are_kept_for_a_week(run_deck, tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    monkeypatch.setattr("totalsession.server.UPLOAD_BYTES", 2000)
+    day = 24 * 60 * 60
+    old = uploads / "2020-01-01"
+    old.mkdir(parents=True)
+    for name, age in (("오래됨.png", 8), ("아직.png", 6)):
+        (old / name).write_bytes(b"x")
+        system.os.utime(old / name, (time.time() - age * day,) * 2)
+    (uploads / "남의 글.txt").write_text("폴더 밖의 것은 건드리지 않는다", encoding="utf-8")
+    system.os.utime(uploads / "남의 글.txt", (0, 0))
+
+    async def scenario(deck, client):
+        while (old / "오래됨.png").exists():  # 켤 때 오래된 것을 치운다
+            await asyncio.sleep(0.01)
+        assert (old / "아직.png").exists() and (uploads / "남의 글.txt").exists()
+        info = await (await client.post("/api/panes", json={})).json()
+        url = f"/api/panes/{info['id']}/files"
+
+        async def drop(name, data):
+            return await client.post(url, params={"name": name}, data=data)
+
+        saved = Path((await (await drop("화면 캡처 (1).png", b"\x89PNG")).json())["path"])
+        today = uploads / time.strftime("%Y-%m-%d")
+        assert saved.read_bytes() == b"\x89PNG" and saved.name.endswith("-화면_캡처_1_.png")
+        # 이름에 폴더 표시가 있어도 받는 폴더 밖에 쓰지 않는다
+        outside = Path((await (await drop("../../밖.png", b"x")).json())["path"])
+        assert outside.parent == saved.parent == today and outside.name.endswith("-밖.png")
+        again = Path((await (await drop("화면 캡처 (1).png", b"y")).json())["path"])
+        assert again != saved and saved.read_bytes() == b"\x89PNG"  # 같은 이름도 덮어쓰지 않는다
+        assert (await drop("", b"x")).status == 200
+        assert (await drop("빈.png", b"")).status == 400
+        assert (await drop("큰.png", b"x" * 5000)).status == 413
+        assert len(list(today.iterdir())) == 4  # 받다 만 것은 남지 않는다
+        assert (await client.post("/api/panes/없음/files", data=b"x")).status == 404
+        assert (await client.post(url, data=b"x", headers={"Origin": "http://evil.example"})).status == 403
+
+    run_deck(scenario)
+    today = uploads / time.strftime("%Y-%m-%d")
+    assert len(list(today.iterdir())) == 4  # 꺼도 남아 있어서 다시 켠 뒤에도 주소가 통한다
+    server.sweep_uploads(time.time() + 6 * day)
+    assert len(list(today.iterdir())) == 4 and not old.exists()  # 빈 날짜 폴더도 치운다
+    server.sweep_uploads(time.time() + 8 * day)
+    assert not today.exists() and (uploads / "남의 글.txt").exists()
 
 
 def test_closing_a_pane_stops_claude(run_deck):
