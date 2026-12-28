@@ -118,7 +118,7 @@ Windows에서는 `Ctrl+V`로 붙여넣고, 글을 고른 상태에서 `Ctrl+C`�
 ## 고치는 사람에게
 
 `uv run pytest` 로 검사합니다. 운영체제마다 다른 코드는 `system.py`에 모여 있습니다. 화면의 터미널 부품은 [xterm.js](https://github.com/xtermjs/xterm.js) 6.0.0과
-addon-fit 0.11.0입니다 (MIT, npm 체크섬 대조함).
+addon-fit 0.11.0, addon-unicode11 0.9.0입니다 (MIT, npm 체크섬 대조함).
 
 ## 라이선스
 

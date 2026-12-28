@@ -89,8 +89,12 @@ function addPane(info) {
     scrollback: 10000,
     ...(info.windows_build && { windowsPty: { backend: "conpty", buildNumber: info.windows_build } }),
     macOptionClickForcesSelection: true, // Claude가 마우스를 쓰는 화면에서도 Option+드래그로 고를 수 있다
+    allowProposedApi: true, // 아래 유니코드 11 폭 계산에 필요하다
     ...termLook(),
   });
+  // 이모지를 Claude처럼 두 칸으로 센다. 한 칸으로 세면 자리가 어긋나 지난 글자가 남는다
+  term.loadAddon(new Unicode11Addon.Unicode11Addon());
+  term.unicode.activeVersion = "11";
   if (!MAC) term.attachCustomKeyEventHandler((event) => copyOrPaste(event, term));
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
