@@ -26,13 +26,17 @@ button { cursor: pointer; white-space: nowrap; }
 button:hover { border-color: var(--muted); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-header { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+/* 양옆 너비가 달라도 제목이 가운데에 오도록 세 칸으로 나눈다 */
+header { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr); align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+header h1 { margin: 0; font-size: 16px; font-weight: 700; }
+.head-left, .head-right { min-width: 0; display: flex; align-items: center; gap: 12px; }
+.head-right { justify-content: flex-end; }
 #notice { flex: 1; min-width: 0; color: var(--wait); overflow: hidden; text-overflow: ellipsis; }
 
 main { flex: 1; min-height: 0; display: flex; }
-#panes { flex: 1; min-width: 0; display: grid; gap: 1px; grid-auto-rows: minmax(0, 1fr); }
-#panes:empty::after { content: "왼쪽의 ‘새 세션’을 눌러 시작하세요."; display: grid; place-items: center; background: var(--ground); color: var(--muted); }
-.pane { box-shadow: 0 0 0 1px var(--line); min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--ground); }
+#panes { flex: 1; min-width: 0; min-height: 0; position: relative; } /* 칸의 자리와 크기는 deck.js의 arrange가 정한다 */
+#panes:empty::after { content: "왼쪽의 ‘새 세션’을 눌러 시작하세요."; height: 100%; display: grid; place-items: center; background: var(--ground); color: var(--muted); }
+.pane { position: absolute; box-shadow: 0 0 0 1px var(--line); min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--ground); }
 .pane-head { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 12px; background: var(--raised); }
 .pane-head .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane-head button { padding: 0 8px; }
@@ -41,7 +45,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .pane[data-status="waiting"] .status { color: var(--on-wait); background: var(--wait); border-radius: 4px; padding: 0 6px; }
 .pane[data-status="error"] .status { color: var(--bad); }
 .pane:focus-within .pane-head { background: var(--focus); }
-.term { flex: 1; min-height: 0; padding: 6px 0 4px 10px; overflow: hidden; }
+.term { flex: 1; min-height: 0; isolation: isolate; padding: 6px 0 4px 10px; overflow: hidden; }
 .term.larger { overflow: auto; } /* 다른 창에 맞춘 큰 화면은 밀어서 본다 */
 .term.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; } /* 파일을 놓을 수 있는 자리 */
 
@@ -52,9 +56,11 @@ main { flex: 1; min-height: 0; display: flex; }
 /* 두 목록 사이의 손잡이. 높이를 정하면 열린 세션은 그 높이, 이전 대화는 남은 자리를 쓴다 */
 #list.sized #open-box { flex: 0 1 var(--open-height); min-height: 48px; max-height: none; }
 #list.sized #past-box { flex: 1 1 0; min-height: 48px; }
-#list-split { flex: none; height: 10px; margin: -10px 0; cursor: row-resize; touch-action: none; display: grid; place-items: center; border-radius: 5px; }
-#list-split::before { content: ""; width: 36px; height: 3px; border-radius: 2px; background: var(--line); }
-#list-split:hover::before, #list-split:focus-visible::before, #list-split.dragging::before { background: var(--accent); }
+#list-split { flex: none; margin: -10px 0; }
+.pane-split { position: absolute; z-index: 1; top: -6px; left: 0; right: 0; }
+#list-split, .pane-split { height: 10px; cursor: row-resize; touch-action: none; display: grid; place-items: center; border-radius: 5px; }
+#list-split::before, .pane-split::before { content: ""; width: 36px; height: 3px; border-radius: 2px; background: var(--line); }
+:is(#list-split, .pane-split):is(:hover, :focus-visible, .dragging)::before { background: var(--accent); }
 #list h2 { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; margin: 0; padding: 7px 10px; background: var(--raised); color: var(--muted); }
 #open-box h2 { background: var(--accent); color: var(--on-accent); }
 .count { font-variant-numeric: tabular-nums; }
@@ -116,5 +122,5 @@ summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
   main { flex-direction: column; }
   #list { width: auto; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--line); }
   #side { width: auto; height: 40%; border-left: 0; border-top: 1px solid var(--line); }
-  header { flex-wrap: wrap; }
+  header, .head-right { display: flex; flex-wrap: wrap; }
 }

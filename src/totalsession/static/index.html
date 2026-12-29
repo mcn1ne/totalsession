@@ -10,22 +10,27 @@
 </head>
 <body>
 <header>
-  <button type="button" id="toggle-list" aria-expanded="true">목록 접기</button>
-  <span id="notice" role="status"></span>
-  <label class="choice">보기
-    <select id="layout">
-      <option value="split">나눠 보기</option>
-      <option value="single">하나씩 보기</option>
-    </select>
-  </label>
-  <label class="choice">화면
-    <select id="theme">
-      <option value="auto">기기 설정</option>
-      <option value="light">데이</option>
-      <option value="dark">나이트</option>
-    </select>
-  </label>
-  <button type="button" id="toggle" aria-expanded="true">곁질문 접기</button>
+  <div class="head-left">
+    <button type="button" id="toggle-list" aria-expanded="true">목록 접기</button>
+    <span id="notice" role="status"></span>
+  </div>
+  <h1>TotalSession</h1>
+  <div class="head-right">
+    <label class="choice">보기
+      <select id="layout">
+        <option value="split">나눠 보기</option>
+        <option value="single">하나씩 보기</option>
+      </select>
+    </label>
+    <label class="choice">화면
+      <select id="theme">
+        <option value="auto">기기 설정</option>
+        <option value="light">데이</option>
+        <option value="dark">나이트</option>
+      </select>
+    </label>
+    <button type="button" id="toggle" aria-expanded="true">곁질문 접기</button>
+  </div>
 </header>
 <main>
   <nav id="list" aria-label="세션 목록">

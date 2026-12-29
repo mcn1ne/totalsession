@@ -80,7 +80,13 @@ function addPane(info) {
   const close = make("button", "", "닫기");
   head.append(name, status, close);
   const holder = make("div", "term");
-  root.append(head, holder);
+  const split = make("div", "pane-split");
+  split.title = "끌어서 높이 조절 · 두 번 눌러 같은 높이로";
+  split.tabIndex = 0;
+  split.setAttribute("role", "separator");
+  split.setAttribute("aria-orientation", "horizontal");
+  split.setAttribute("aria-label", "위 세션과 이 세션의 높이 조절");
+  root.append(head, holder, split);
   $("panes").append(root);
 
   const term = new Terminal({
@@ -100,8 +106,9 @@ function addPane(info) {
   term.loadAddon(fit);
   term.open(holder);
 
-  const pane = { id: info.id, root, status, term, name: folderName(info.cwd), label: name };
+  const pane = { id: info.id, root, split, status, term, name: folderName(info.cwd), label: name };
   panes.set(info.id, pane);
+  dragSplit(split, (y) => sizePanes(pane, y), () => evenPanes(pane), () => root.getBoundingClientRect().top);
 
   const socket = new WebSocket(socketUrl(`/ws/panes/${info.id}`));
   socket.binaryType = "arraybuffer";
@@ -208,8 +215,54 @@ function arrange() {
   if (!panes.has(current)) current = panes.keys().next().value ?? null;
   const alone = single();
   for (const [id, pane] of panes) pane.root.hidden = alone && id !== current;
-  const columns = alone ? 1 : Math.ceil(Math.sqrt(panes.size)) || 1;
-  $("panes").style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  const shown = alone ? [...panes.values()].filter((pane) => pane.id === current) : [...panes.values()];
+  const count = Math.ceil(Math.sqrt(shown.length));
+  const columns = Array.from({ length: count }, (_, at) => shown.filter((_, index) => index % count === at));
+  columns.forEach((column, at) => {
+    const total = column.reduce((sum, pane) => sum + share(pane), 0);
+    let above = 0;
+    column.forEach((pane, row) => {
+      pane.column = column;
+      pane.split.hidden = row === 0; // 손잡이는 바로 위 칸과의 경계에 있다
+      // 1px은 칸 사이의 선 자리
+      Object.assign(pane.root.style, {
+        left: `${(at / count) * 100}%`,
+        width: `calc(${100 / count}% - 1px)`,
+        top: `${(above / total) * 100}%`,
+        height: `calc(${(share(pane) / total) * 100}% - 1px)`,
+      });
+      above += share(pane);
+    });
+  });
+}
+
+// 나눠 보기의 세로 크기: 같은 열 안에서 칸마다 차지하는 몫. 정하지 않은 칸은 1이라 똑같이 나뉜다
+const shares = load("pane-shares", {});
+const share = (pane) => shares[pane.id] ?? 1;
+
+function saveShares() {
+  for (const id of Object.keys(shares)) if (!panes.has(id)) delete shares[id];
+  localStorage.setItem("pane-shares", JSON.stringify(shares));
+  arrange();
+}
+
+// 이 칸과 바로 위 칸의 경계를 화면 높이 y로 옮긴다. 같은 열의 다른 칸과 다른 열은 그대로다
+function sizePanes(pane, y) {
+  const upper = pane.column[pane.column.indexOf(pane) - 1];
+  if (!upper) return;
+  const top = upper.root.getBoundingClientRect().top;
+  const height = pane.root.getBoundingClientRect().bottom - top;
+  const least = Math.min(100, height / 2);
+  const ratio = Math.max(least, Math.min(y - top, height - least)) / height;
+  const both = share(upper) + share(pane);
+  shares[upper.id] = both * ratio;
+  shares[pane.id] = both * (1 - ratio);
+  saveShares();
+}
+
+function evenPanes(pane) {
+  for (const { id } of pane.column) delete shares[id];
+  saveShares();
 }
 
 // 지금 보고 있는 칸: 하나씩 보기에서는 보이는 칸, 나눠 보기에서는 고른 칸. 다른 창을 보고 있으면 없다
@@ -617,7 +670,31 @@ $("toggle-list").onclick = () => {
   $("toggle-list").setAttribute("aria-expanded", String(open));
 };
 
-// 열린 세션과 이전 대화 사이의 손잡이: 끌거나 화살표 키로 높이를 나눈다. 두 번 누르면 처음대로
+// 위아래를 나누는 손잡이: 끌거나 화살표 키로 옮기고, 두 번 누르면 처음대로.
+// move는 옮길 자리(화면 높이)를 받고, edge는 지금 자리를 돌려준다
+function dragSplit(split, move, reset, edge) {
+  split.onmousedown = (event) => event.preventDefault(); // 끄는 동안에도 글 쓰던 칸을 떠나지 않는다
+  split.onpointerdown = (event) => {
+    if (event.button !== 0) return;
+    const grip = event.clientY - edge(); // 잡은 순간 경계가 튀지 않게 한다
+    split.setPointerCapture(event.pointerId);
+    split.classList.add("dragging");
+    split.onpointermove = (event) => move(event.clientY - grip);
+  };
+  split.onpointerup = split.onpointercancel = () => {
+    split.classList.remove("dragging");
+    split.onpointermove = null;
+  };
+  split.ondblclick = reset;
+  split.onkeydown = (event) => {
+    const step = { ArrowUp: -24, ArrowDown: 24 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    move(edge() + step);
+  };
+}
+
+// 열린 세션과 이전 대화의 높이를 나눈다
 function sizeLists(height) {
   const list = $("list");
   if (height == null) {
@@ -633,25 +710,8 @@ function sizeLists(height) {
   localStorage.setItem("open-height", JSON.stringify(fitted));
 }
 {
-  const split = $("list-split");
-  const drag = (event) => sizeLists(event.clientY - $("open-box").getBoundingClientRect().top - 5); // 손잡이 가운데를 잡는다
-  split.onpointerdown = (event) => {
-    event.preventDefault();
-    split.setPointerCapture(event.pointerId);
-    split.classList.add("dragging");
-    split.onpointermove = drag;
-  };
-  split.onpointerup = split.onpointercancel = () => {
-    split.classList.remove("dragging");
-    split.onpointermove = null;
-  };
-  split.ondblclick = () => sizeLists(null);
-  split.onkeydown = (event) => {
-    const step = { ArrowUp: -24, ArrowDown: 24 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    sizeLists($("open-box").getBoundingClientRect().height + step);
-  };
+  const box = () => $("open-box").getBoundingClientRect();
+  dragSplit($("list-split"), (y) => sizeLists(y - box().top), () => sizeLists(null), () => box().bottom);
   const saved = load("open-height", null);
   if (typeof saved === "number") {
     $("list").style.setProperty("--open-height", `${saved}px`);
